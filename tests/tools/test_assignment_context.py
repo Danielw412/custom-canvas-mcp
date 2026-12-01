@@ -232,6 +232,69 @@ class TestNoSecretsAndHonestGaps:
         assert "output budget used" in omitted
         assert "Nothing" not in omitted
 
+    async def test_nothing_omitted_only_when_everything_was_read(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT,
+            "description": '<a href="/courses/1/files/501">manual</a> <a href="/courses/1/pages/safety-rules">p</a>',
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert section(text, "Not included").strip() == "- Nothing: every referenced resource was read in full."
+
+    async def test_attachments_listed_without_text_are_not_included(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": '<a href="/courses/1/files/501">manual</a>',
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11", include_attachment_text=False)
+        omitted = section(text, "Not included")
+        assert "Nothing" not in omitted
+        assert "include_attachment_text=false" in omitted and "1 attachment" in omitted
+
+    async def test_truncated_attachment_is_not_included_in_full(self, canvas, context_tool):
+        text = await context_tool(course_identifier="1", assignment_id="11", max_attachment_chars=20)
+        omitted = section(text, "Not included")
+        assert "file_id=501" in omitted and "offset=20" in omitted
+
+    async def test_scanned_attachment_without_ocr_is_not_included(self, canvas, context_tool):
+        canvas.add_file(503, fx.scanned_pdf(["Scanned worksheet"]), "scan.pdf",
+                        course_id=1, content_type="application/pdf")
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": '<a href="/courses/1/files/503">worksheet</a>',
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11")  # OCR_BACKEND=off
+        omitted = section(text, "Not included")
+        assert "file_id=503" in omitted and "not extracted" in omitted
+
+    async def test_external_links_are_reported_and_counted_beyond_the_listing_limit(self, canvas, context_tool):
+        links = "".join(f'<a href="https://example.org/{n}">x</a>' for n in range(60))
+        canvas.routes["/courses/1/assignments/11"] = {**ASSIGNMENT, "description": links}
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        listed = section(text, "Links to other sites (not opened by this tool)")
+        assert "https://example.org/49" in listed and "https://example.org/50" not in listed
+        assert "10 more" in listed
+        omitted = section(text, "Not included")
+        assert "60 link(s) to other sites" in omitted and "10 not listed" in omitted
+
+    async def test_quiz_questions_are_not_included(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": "", "submission_types": ["online_quiz"], "quiz_id": 55,
+        }
+        canvas.routes["/courses/1/quizzes/55"] = {"id": 55, "question_count": 10}
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "Quiz questions" in section(text, "Not included")
+
+    async def test_unreadable_quiz_id_is_reported(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": "", "submission_types": ["online_quiz"], "quiz_id": "55/questions",
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "Quiz settings" in section(text, "Could not retrieve")
+        assert not any("quizzes" in endpoint for endpoint in canvas.endpoints())
+
+    async def test_unexpected_module_placement_response_is_reported(self, canvas, context_tool):
+        canvas.routes["/courses/1/module_item_sequence"] = ["not", "an", "object"]
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "Module placement" in section(text, "Could not retrieve")
+
     async def test_rubric_attached_but_not_returned(self, canvas, context_tool):
         canvas.routes["/courses/1/assignments/11"] = {**ASSIGNMENT, "rubric": None}
         text = await context_tool(course_identifier="1", assignment_id="11")

@@ -108,7 +108,10 @@ class Hit:
 class Coverage:
     """What was and was not searched, grouped by reason for a compact report."""
 
-    searched: dict[str, set[str]] = field(default_factory=dict)
+    #: Per course, the categories whose reads completed (successfully, or
+    #: failed with the failure recorded in ``problems``). Anything missing
+    #: when the time limit hits was cut short.
+    done: dict[str, set[str]] = field(default_factory=dict)
     problems: dict[str, list[str]] = field(default_factory=dict)
     files_searched: int = 0
     files_skipped: dict[str, int] = field(default_factory=dict)
@@ -137,6 +140,20 @@ def _short_reason(error: str) -> str:
     if status:
         return f"Canvas returned HTTP {status}"
     return "request failed"
+
+
+def _unfinished(requested: set[str], done: set[str]) -> str:
+    """Name what a course cut short by the time limit did not finish reading."""
+    parts = sorted((requested - {"files"}) - done)
+    if "files" in requested:
+        # Content read only to find linked files (the requested types are
+        # already named above), and the course file list itself.
+        sources = sorted((LINK_SOURCES - requested) - done)
+        if sources:
+            parts.append("files linked from " + ", ".join(sources))
+        if "files" not in done:
+            parts.append("course file list")
+    return ", ".join(parts) or "some content"
 
 
 class _Deadline:
@@ -240,7 +257,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
     course_id = str(course["id"])
     code = str(course.get("course_code") or course.get("name") or course_id)
     origin = canvas_web_base()
-    searched = coverage.searched.setdefault(course_id, set())
+    done = coverage.done.setdefault(course_id, set())
     # Files live behind links: when files are searched, every content type that
     # can link to one is read, even if its own items are not requested.
     read = set(types) | (LINK_SOURCES if "files" in types else set())
@@ -277,9 +294,9 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
 
     async def assignments() -> None:
         records = await _read_list(f"/courses/{course_id}/assignments", {"per_page": 100}, deadline)
+        done.add("assignments")
         if isinstance(records, str):
             return note("Assignments", records)
-        searched.add("assignments")
         for record in records:
             if not isinstance(record, dict) or record.get("id") is None:
                 continue
@@ -297,7 +314,6 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
         if isinstance(records, str):
             pages_list_failed.append(records)
             return
-        searched.add("pages")
         for record in records:
             if isinstance(record, dict) and record.get("url"):
                 emit(page_item(record))
@@ -305,8 +321,8 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
     async def modules() -> None:
         records = await _read_list(f"/courses/{course_id}/modules", {"per_page": 100, "include[]": ["items"]}, deadline)
         if isinstance(records, str):
+            done.add("modules")
             return note("Modules", records)
-        searched.add("modules")
         for module in records:
             if not isinstance(module, dict) or module.get("id") is None:
                 continue
@@ -347,6 +363,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                     url=str(entry.get("html_url") or entry.get("external_url") or _web_url(f"/courses/{course_id}/modules/items/{entry['id']}")),
                     ids=ids, location=f"{entry_type} in {module_name}", key=key,
                 ))
+        done.add("modules")
 
     async def topics(announcements: bool) -> None:
         kind = "announcements" if announcements else "discussions"
@@ -354,9 +371,9 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
         if announcements:
             params["only_announcements"] = "true"
         records = await _read_list(f"/courses/{course_id}/discussion_topics", params, deadline)
+        done.add(kind)
         if isinstance(records, str):
             return note(kind.capitalize(), records)
-        searched.add(kind)
         for record in records:
             if not isinstance(record, dict) or record.get("id") is None:
                 continue
@@ -382,13 +399,13 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
 
     async def files_list() -> None:
         records = await _read_list(f"/courses/{course_id}/files", {"per_page": 100}, deadline)
+        done.add("files")
         if isinstance(records, str):
             coverage.problem(
                 f"Course file list {_short_reason(records)}; files linked from course content were searched instead",
                 code,
             )
             return
-        searched.add("files")
         for record in records:
             if isinstance(record, dict) and record.get("id") is not None:
                 file = file_from_record(record, course_id)
@@ -407,7 +424,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                 type="syllabus", course_id=course_id, title="Syllabus", body=_text(body),
                 url=_web_url(f"/courses/{course_id}/assignments/syllabus"), ids={}, key=f"syllabus:{course_id}",
             ))
-        searched.add("syllabus")
+        done.add("syllabus")
 
     jobs = []
     if "assignments" in read:
@@ -426,9 +443,12 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
         jobs.append(files_list())
     await asyncio.gather(*jobs)
 
+    if "pages" in read and not pages_list_failed:
+        done.add("pages")
     if "pages" in read and pages_list_failed:
         slugs = [slug for slug in module_pages if not path_segment_error("page", slug)][:MAX_MODULE_PAGES]
         if not slugs:
+            done.add("pages")
             if "pages" in types:
                 note("Pages", pages_list_failed[0])
         else:
@@ -438,7 +458,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                 if isinstance(result, dict) and result.get("url"):
                     emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
                     pages_read += 1
-            searched.add("pages")
+            done.add("pages")
             if "pages" in types:
                 coverage.problem(
                     f"Pages list {_short_reason(pages_list_failed[0])}; searched the pages linked from modules instead",
@@ -854,18 +874,18 @@ def register_search_tools(mcp: FastMCP) -> None:
                 task.cancel()
             if unfinished:
                 await asyncio.gather(*unfinished, return_exceptions=True)
-        if pending:
-            for course in courses:
-                course_id = str(course["id"])
-                missing = sorted((requested - {"files"}) - coverage.searched.get(course_id, set()))
-                if missing:
-                    coverage.problem(
-                        f"Not finished within the search time limit ({', '.join(missing)})",
-                        course_labels[course_id],
-                    )
-        for task in done:
-            if not task.cancelled() and task.exception() is not None:
-                coverage.problem(f"Internal error while reading a course ({type(task.exception()).__name__})", "?")
+        for task, course in zip(tasks, courses, strict=True):
+            course_id = str(course["id"])
+            if task in pending:
+                coverage.problem(
+                    f"Not finished within the search time limit ({_unfinished(requested, coverage.done.get(course_id, set()))})",
+                    course_labels[course_id],
+                )
+            elif task in done and not task.cancelled() and task.exception() is not None:
+                coverage.problem(
+                    f"Internal error while reading the course ({type(task.exception()).__name__})",
+                    course_labels[course_id],
+                )
 
         hits: list[Hit] = []
         name_hits: set[str] = set()

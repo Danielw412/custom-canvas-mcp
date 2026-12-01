@@ -62,6 +62,10 @@ from .documents import DocumentToolError, read_file_text
 MAX_ATTACHMENTS = 10
 MAX_LINKED_PAGES = 5
 MAX_LINKED_LOOKUPS = 10
+MAX_EXTERNAL_LINKS = 50
+#: Document-level notes that mean the extraction stopped early. (Pages or
+#: sheets with missing text carry their own segment note.)
+STOPPED_NOTE_PREFIXES = ("Stopped", "The document was cut")
 LINKED_PAGE_CHARS = 4000
 ATTACHMENT_OCR_PAGES = 5
 SUBMISSION_TYPE_LABELS = {
@@ -241,6 +245,7 @@ async def _module_lines(context: Context, course_id: str, assignment_id: str) ->
         context.failed("Module placement", response["error"])
         return []
     if not isinstance(response, dict):
+        context.failures.append("Module placement: unexpected response from Canvas.")
         return []
     context.sources.append(f"Module placement: GET /api/v1/courses/{course_id}/module_item_sequence")
     modules = {str(m.get("id")): m for m in response.get("modules") or [] if isinstance(m, dict)}
@@ -268,6 +273,7 @@ async def _module_lines(context: Context, course_id: str, assignment_id: str) ->
 async def _quiz_lines(context: Context, course_id: str, quiz_id: Any) -> list[str]:
     quiz_id = str(quiz_id)
     if numeric_id_error(quiz_id=quiz_id):
+        context.failures.append("Quiz settings: Canvas returned an invalid quiz ID for this assignment.")
         return []
     quiz = _checked(
         context, "Quiz settings", f"/courses/{course_id}/quizzes/{quiz_id}",
@@ -288,6 +294,7 @@ async def _quiz_lines(context: Context, course_id: str, quiz_id: Any) -> list[st
     if description:
         lines.append("Quiz instructions:\n" + fence_untrusted(description, "quiz instructions"))
     lines.append("(Questions are not read by this tool.)")
+    context.skipped.append(f"Quiz questions (quiz_id={quiz_id}): not read by this tool")
     return lines
 
 
@@ -343,6 +350,23 @@ async def _attachment_section(
                 f"extract_file_text(file_id={file.file_id}, offset={cut.end})."
             )
         lines.append(fence_untrusted(cut.text or "[no text found]", "attachment text"))
+        if cut.end < cut.total:
+            context.skipped.append(
+                f"Attachment {label} (file_id={file.file_id}): only characters 0-{cut.end} of {cut.total} "
+                f"shown; read the rest with extract_file_text(file_id={file.file_id}, offset={cut.end})"
+            )
+        if any(segment.note for segment in extraction.segments) or any(
+            note.startswith(STOPPED_NOTE_PREFIXES) for note in extraction.notes
+        ):
+            context.skipped.append(
+                f"Attachment {label} (file_id={file.file_id}): part of the file was not extracted "
+                "(see its notes above)"
+            )
+    if not include_text:
+        context.skipped.append(
+            f"Text of the {len(files[:MAX_ATTACHMENTS])} attachment(s) listed above: not extracted "
+            "(include_attachment_text=false); read it with extract_file_text"
+        )
     for link in files[MAX_ATTACHMENTS:]:
         context.skipped.append(
             f"Attachment file_id={link.object_id}: not opened (limit of {MAX_ATTACHMENTS} per call); "
@@ -572,9 +596,16 @@ def register_assignment_context_tools(mcp: FastMCP) -> None:
         external = [link for link in links if link.kind == "external"]
         if external:
             out += ["", "## Links to other sites (not opened by this tool)"]
-            for link in external[:50]:
+            for link in external[:MAX_EXTERNAL_LINKS]:
                 text = fence_untrusted_inline(link.text, "link text") + " " if link.text else ""
                 out.append(f"- {text}{link.url}")
+            unlisted = len(external) - MAX_EXTERNAL_LINKS
+            if unlisted > 0:
+                out.append(f"({unlisted} more not listed.)")
+            context.skipped.append(
+                f"{len(external)} link(s) to other sites: listed, not opened"
+                + (f"; {unlisted} not listed (limit {MAX_EXTERNAL_LINKS})" if unlisted > 0 else "")
+            )
 
         out += ["", "## Exact dates (as Canvas returned them)", render_raw_dates(assignment_raw_dates(assignment)).strip()]
         out += ["", "## Sources", *(f"- {source}" for source in dict.fromkeys(context.sources))]

@@ -280,6 +280,56 @@ class TestReviewRegressions:
         assert "assignment_id=11" in text and "announcement_id=90" in text
         assert "Not finished within the search time limit (pages): CHEM 101" in text
 
+    async def test_unfinished_link_discovery_is_reported_for_a_files_only_search(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        real = search_module._read_list
+
+        async def stalled_assignments(endpoint, params, deadline):
+            if endpoint == "/courses/2/assignments":
+                await asyncio.sleep(30)
+            return await real(endpoint, params, deadline)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", stalled_assignments)
+        text = await search(query="endpoint", content_types=["files"], search_file_contents=False)
+        assert "Not finished within the search time limit" in text and "BIO 200" in text
+        assert "files linked from assignments" in text
+
+    async def test_modules_count_as_searched_only_after_their_items(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        canvas.routes["/courses/1/modules"] = [{"id": 70, "name": "Week 1"}]  # items left out
+        real = search_module._read_list
+
+        async def stalled_items(endpoint, params, deadline):
+            if endpoint == "/courses/1/modules/70/items":
+                await asyncio.sleep(30)
+            return await real(endpoint, params, deadline)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", stalled_items)
+        text = await search(query="titration", content_types=["modules"], search_file_contents=False)
+        assert "Not finished within the search time limit (modules): CHEM 101" in text
+
+    async def test_a_failing_course_is_named_and_the_others_still_return(self, canvas, search, monkeypatch):
+        real = search_module._course_items
+
+        async def broken_for_bio(course, *args, **kwargs):
+            if course["id"] == 2:
+                raise RuntimeError("boom")
+            return await real(course, *args, **kwargs)
+
+        monkeypatch.setattr(search_module, "_course_items", broken_for_bio)
+        text = await search(query="titration", search_file_contents=False)
+        assert "assignment_id=11" in text
+        assert "Internal error while reading the course (RuntimeError): BIO 200" in text
+        assert "boom" not in text and "time limit" not in text
+
     async def test_slide_titles_count(self, canvas, search):
         canvas.add_file(601, fx.pptx_bytes(), "bio.pptx", course_id=2)
         canvas.routes["/courses/2/assignments"] = [
