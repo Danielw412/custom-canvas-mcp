@@ -23,11 +23,16 @@ REPO="$(cd "$HERE/../.." && pwd)"
 CONFIG="$HOME/.config/canvas-mcp"
 KEYS="$CONFIG/keys"
 UNITS="$HOME/.config/systemd/user"
-# The port is remembered, so a plain rerun never moves the service back to 8800.
+# The port is remembered, so a plain rerun never moves the service back to 8800;
+# an install from before the port file existed is read from its unit.
 saved_port="$(cat "$CONFIG/port" 2>/dev/null || true)"
+if [[ -z "$saved_port" && -f "$UNITS/canvas-mcp.service" ]]; then
+  saved_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$UNITS/canvas-mcp.service" | head -n 1)"
+fi
 PORT="${CANVAS_MCP_PORT:-${saved_port:-8800}}"
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "CANVAS_MCP_PORT must be a number" >&2; exit 2; }
 TUNNEL_CLIENT="${TUNNEL_CLIENT:-/usr/local/bin/tunnel-client}"
+TUNNEL_ENV_FILE="$CONFIG/tunnel.env"
 TUNNEL_PROFILE_DIR="$HOME/.config/tunnel-client"
 TUNNEL_HEALTH="${CANVAS_MCP_TUNNEL_HEALTH:-127.0.0.1:8083}"
 UV="${UV:-$(command -v uv || echo "$HOME/.local/bin/uv")}"
@@ -54,12 +59,49 @@ umask 077
 
 # A secret file must be yours and unreadable by anyone else.
 require_private() {
-  local file="$1"
-  [[ "$(stat -c %u -- "$file")" == "$(id -u)" ]] || { echo "!! $file must be owned by $(id -un)" >&2; exit 1; }
-  if (( (8#$(stat -c %a -- "$file") & 8#077) != 0 )); then
-    echo "!! $file is readable by other users; run: chmod 600 '$file'" >&2
+  local file="$1" name="${2:-$1}"
+  [[ "$(stat -L -c %u -- "$file")" == "$(id -u)" ]] || { echo "!! $name must be owned by $(id -un)" >&2; exit 1; }
+  if (( (8#$(stat -L -c %a -- "$file") & 8#077) != 0 )); then
+    echo "!! $name is readable by other users; run: chmod 600 '$name'" >&2
     exit 1
   fi
+}
+
+# Copy a secret file into this installer's private directory. It is opened
+# once and checked through that descriptor, so the file checked is the file
+# copied, and a later swap of the original cannot reach the service.
+import_secret_file() {
+  local src dest="$2" tmp
+  src="$(realpath -e -- "$1" 2>/dev/null)" || { echo "!! $1 not found" >&2; exit 1; }
+  if [[ "$src" == "$(realpath -m -- "$dest")" ]]; then
+    require_private "$src"
+    return
+  fi
+  exec 3<"$src"
+  require_private /dev/fd/3 "$src"
+  tmp="$(mktemp "$dest.XXXXXX")"
+  cat <&3 >"$tmp"
+  exec 3<&-
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+# Retry a probe until it succeeds or a wall-clock deadline passes (each try <= 10 s).
+wait_until() {
+  local deadline=$((SECONDS + $1))
+  shift
+  while ((SECONDS < deadline)); do
+    timeout 10 "$@" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# True once no tailnet route is left on port $1.
+retire_route() {
+  local out
+  out="$(tailscale serve --https="$1" off 2>&1)" && return 0
+  [[ "$out" == *"does not exist"* ]]
 }
 
 # --- code and dependencies -------------------------------------------------
@@ -74,6 +116,10 @@ say "Installing locked dependencies (with OCR)"
 
 # --- private configuration -------------------------------------------------
 install -d -m 700 "$CONFIG" "$KEYS"
+# A route on an old port is removed below; until that succeeds it stays listed.
+if [[ -n "$saved_port" && "$saved_port" != "$PORT" ]]; then
+  echo "$saved_port" >> "$CONFIG/retired-ports"
+fi
 echo "$PORT" > "$CONFIG/port"
 if [[ ! -s "$CONFIG/canvas-token" ]]; then
   cat >&2 <<EOF
@@ -143,12 +189,7 @@ systemctl --user restart canvas-mcp
 loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes ||
   echo "!! Lingering is off: run 'loginctl enable-linger $USER' so the service starts at boot."
 
-ready=0
-for _ in $(seq 1 30); do
-  "$REPO/.venv/bin/python" "$HERE/check.py" --url "http://127.0.0.1:$PORT/mcp" >/dev/null 2>&1 && { ready=1; break; }
-  sleep 1
-done
-if [[ $ready != 1 ]]; then
+if ! wait_until 30 "$REPO/.venv/bin/python" "$HERE/check.py" --url "http://127.0.0.1:$PORT/mcp"; then
   echo "!! canvas-mcp did not answer on 127.0.0.1:$PORT within 30 s; see: journalctl --user -u canvas-mcp -n 50" >&2
   exit 1
 fi
@@ -156,10 +197,18 @@ fi
 # --- tailnet ---------------------------------------------------------------
 if command -v tailscale >/dev/null 2>&1; then
   tailscale serve --bg --https="$PORT" "http://127.0.0.1:$PORT" >/dev/null
-  if [[ -n "$saved_port" && "$saved_port" != "$PORT" ]]; then
-    tailscale serve --https="$saved_port" off >/dev/null 2>&1 &&
-      say "Removed the old tailnet route on port $saved_port" ||
-      echo "!! Could not remove the old tailnet route on port $saved_port (tailscale serve status)" >&2
+  if [[ -s "$CONFIG/retired-ports" ]]; then
+    pending=""
+    for old in $(sort -un "$CONFIG/retired-ports"); do
+      [[ "$old" == "$PORT" ]] && continue
+      if retire_route "$old"; then
+        say "Removed the old tailnet route on port $old"
+      else
+        echo "!! Could not remove the old tailnet route on port $old; will retry on the next run" >&2
+        pending+="$old"$'\n'
+      fi
+    done
+    printf '%s' "$pending" > "$CONFIG/retired-ports"
   fi
   host="$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
   echo "$host" > "$CONFIG/tailnet-host"
@@ -168,19 +217,24 @@ fi
 
 # --- ChatGPT tunnel (optional) ---------------------------------------------
 [[ -n "$tunnel_id" ]] && echo "$tunnel_id" > "$CONFIG/tunnel-id"
+# The runtime key is kept in $TUNNEL_ENV_FILE (0600, this directory); the unit
+# reads only that copy. Older installs saved a path to the file instead.
 if [[ -n "$tunnel_env" ]]; then
-  # Absolute, so the unit finds it; checked before it is ever used.
-  tunnel_env="$(realpath -e -- "$tunnel_env" 2>/dev/null)" || { echo "tunnel env file not found" >&2; exit 1; }
-  require_private "$tunnel_env"
-  echo "$tunnel_env" > "$CONFIG/tunnel-env-path"
+  import_secret_file "$tunnel_env" "$TUNNEL_ENV_FILE"
+elif [[ ! -s "$TUNNEL_ENV_FILE" && -s "$CONFIG/tunnel-env-path" ]]; then
+  import_secret_file "$(cat "$CONFIG/tunnel-env-path")" "$TUNNEL_ENV_FILE"
 fi
-tunnel=0
-if [[ -s "$CONFIG/tunnel-id" && -s "$CONFIG/tunnel-env-path" && -x "$TUNNEL_CLIENT" ]]; then
+rm -f "$CONFIG/tunnel-env-path"
+tunnel=0 tunnel_error=""
+if [[ -s "$CONFIG/tunnel-id" && -s "$TUNNEL_ENV_FILE" ]]; then
+  [[ -x "$TUNNEL_CLIENT" ]] || tunnel_error="tunnel-client not found at $TUNNEL_CLIENT (set TUNNEL_CLIENT)"
+elif [[ -s "$CONFIG/tunnel-id" || -s "$TUNNEL_ENV_FILE" ]]; then
+  tunnel_error="half configured: it needs both --tunnel-id and --tunnel-env"
+fi
+if [[ -s "$CONFIG/tunnel-id" && -s "$TUNNEL_ENV_FILE" && -z "$tunnel_error" ]]; then
   tunnel=1
   tunnel_id="$(cat "$CONFIG/tunnel-id")"
-  tunnel_env="$(cat "$CONFIG/tunnel-env-path")"
-  [[ -f "$tunnel_env" ]] || { echo "tunnel env file $tunnel_env not found" >&2; exit 1; }
-  require_private "$tunnel_env"
+  require_private "$TUNNEL_ENV_FILE"
   install -d -m 700 "$TUNNEL_PROFILE_DIR"
   profile="$TUNNEL_PROFILE_DIR/canvas-mcp.yaml"
   cat > "$profile" <<EOF
@@ -208,13 +262,13 @@ mcp:
     X-MCP-Access-Key: "file:$KEYS/chatgpt-tunnel"
 EOF
   chmod 600 "$profile"
-  sed -e "s|@REPO@|$REPO|g" -e "s|@TUNNEL_ENV@|$tunnel_env|g" -e "s|@TUNNEL_CLIENT@|$TUNNEL_CLIENT|g" \
+  sed -e "s|@REPO@|$REPO|g" -e "s|@TUNNEL_ENV@|$TUNNEL_ENV_FILE|g" -e "s|@TUNNEL_CLIENT@|$TUNNEL_CLIENT|g" \
     "$HERE/canvas-mcp-tunnel.service" > "$UNITS/canvas-mcp-tunnel.service"
   systemctl --user daemon-reload
   systemctl --user enable canvas-mcp-tunnel >/dev/null 2>&1
   systemctl --user restart canvas-mcp-tunnel
   say "ChatGPT tunnel service started (profile canvas-mcp, health http://$TUNNEL_HEALTH/readyz)"
-else
+elif [[ -z "$tunnel_error" ]]; then
   echo "    ChatGPT tunnel not configured (needs --tunnel-id and --tunnel-env; see README)."
 fi
 
@@ -224,14 +278,12 @@ status=0
 if [[ -s "$CONFIG/tailnet-host" ]]; then
   "$REPO/.venv/bin/python" "$HERE/check.py" --url "https://$(cat "$CONFIG/tailnet-host"):$PORT/mcp" || status=1
 fi
-if [[ $tunnel == 1 ]]; then
-  tunnel_ready=0
-  for _ in $(seq 1 30); do
-    "$REPO/.venv/bin/python" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)' \
-      "http://$TUNNEL_HEALTH/readyz" >/dev/null 2>&1 && { tunnel_ready=1; break; }
-    sleep 1
-  done
-  if [[ $tunnel_ready == 1 ]]; then
+if [[ -n "$tunnel_error" ]]; then
+  echo "FAIL ChatGPT tunnel: $tunnel_error"
+  status=1
+elif [[ $tunnel == 1 ]]; then
+  if wait_until 30 "$REPO/.venv/bin/python" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)' \
+      "http://$TUNNEL_HEALTH/readyz"; then
     echo "ok   ChatGPT tunnel ready (http://$TUNNEL_HEALTH/readyz)"
   else
     echo "FAIL ChatGPT tunnel not ready after 30 s; see: journalctl --user -u canvas-mcp-tunnel -n 50"

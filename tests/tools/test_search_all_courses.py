@@ -389,6 +389,32 @@ class TestReviewRegressions:
         assert "page_url=safety-rules" in text
         assert "Not finished within the search time limit (pages): CHEM 101" in text
 
+    async def test_a_stalled_unrelated_category_does_not_hold_back_fallback_pages(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        real = search_module._read_list
+
+        async def stalled_assignments(endpoint, params, deadline, **kwargs):
+            if endpoint == "/courses/1/assignments":
+                await asyncio.sleep(30)
+            return await real(endpoint, params, deadline, **kwargs)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", stalled_assignments)
+        text = await search(query="goggles", search_file_contents=False)
+        assert "page_url=safety-rules" in text
+        assert "Not finished within the search time limit (assignments): CHEM 101" in text
+
+    async def test_unreadable_fallback_pages_are_reported_as_such(self, canvas, search):
+        canvas.routes["/courses/1/pages/safety-rules"] = http_error(500)
+        text = await search(query="endpoint", content_types=["files"], search_file_contents=False)
+        assert ("none of the 1 pages linked from modules could be read (Canvas returned HTTP 500); "
+                "files linked only from pages may be missing: CHEM 101") in text
+        assert "found only through pages linked from modules" not in text
+        assert "locked or unpublished" not in text
+
     async def test_files_only_search_reports_page_discovery_gaps(self, canvas, search):
         canvas.routes["/courses/1/modules"] = []  # Pages tab disabled and no module pages
         text = await search(query="endpoint", content_types=["files"], search_file_contents=False)

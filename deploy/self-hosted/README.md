@@ -70,7 +70,9 @@ the health check. Rerunning it never overwrites settings, keys or the token.
    (umask 077; read -rsp 'Runtime API key: ' k; echo
     printf 'CONTROL_PLANE_API_KEY=%s\n' "$k" > ~/.config/canvas-mcp/tunnel.env)
    ```
-   The installer refuses an env file that other users can read.
+   The installer refuses an env file that other users can read. A file given
+   elsewhere is copied into `~/.config/canvas-mcp/tunnel.env`, and the service
+   reads only that copy.
 3. `deploy/self-hosted/install.sh --tunnel-id tunnel_... --tunnel-env ~/.config/canvas-mcp/tunnel.env`
 4. In ChatGPT (developer mode) add a custom connector, choose **Tunnel**, pick the
    tunnel, and set authentication to **No authentication** (the tunnel is the
@@ -117,14 +119,16 @@ Other streamable-HTTP clients take the same URL and header.
 | Tunnel | `systemctl --user status canvas-mcp-tunnel` · `curl -s 127.0.0.1:8083/readyz` |
 | Settings | `~/.config/canvas-mcp/server.env`, then restart |
 | Rotate a client key | `install.sh --revoke-key clients` (a new one is created) · `--add-key laptop` for another client |
+| Rotate the tunnel's runtime key | rewrite `~/.config/canvas-mcp/tunnel.env` (step 2 above), then `install.sh` |
 | Update | `install.sh --update` (git pull --ff-only, uv sync, restart, health check) |
 | Enable submissions | in server.env: `STUDENT_WRITE_TOOLS=submit_assignment` and `ALLOWED_WRITE_TOOLS=submit_assignment`, then restart |
 | Change the port | `CANVAS_MCP_PORT=8801 install.sh` (remembered in `~/.config/canvas-mcp/port`; the old tailnet route is removed) |
 | Unpublish from tailnet | `tailscale serve --https=8800 off` |
 
-`install.sh` exits non-zero when the service does not start, Canvas does not
-return your profile (for example, a revoked token), the tailnet URL fails, or
-the tunnel is not ready.
+`install.sh` exits non-zero when the service does not start within 30 s,
+Canvas does not return your profile (for example, a revoked token), the
+tailnet URL fails, or a configured tunnel is missing its client, half
+configured, or not ready within 30 s.
 
 The service has `Restart=always`, `MemoryMax=2G` (covering the document worker
 processes), and is enabled for `default.target`, so with lingering it starts at

@@ -391,3 +391,58 @@ class TestRender:
         result = d.render_image_file(fx.text_image(["x"]), image_format="png", grayscale=True, max_long_edge=700)
         assert result.total_pages == 1
         assert max(result.pages[0].width, result.pages[0].height) == 700
+
+
+class TestTruncationIsExplicit:
+    """``truncated`` is set exactly when an extractor discards text, never guessed."""
+
+    def test_docx_cut_at_a_space_is_still_truncated(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("alpha beta gamma delta epsilon")
+        document.add_paragraph("a second paragraph that is never read")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 11)  # cut lands on the space after "beta"
+        result = d.extract(buffer.getvalue(), "docx")
+        assert result.truncated and result.incomplete
+        assert "cut at the server's extraction limit" in " ".join(result.notes)
+
+    def test_html_cut_inside_a_comment_is_truncated(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
+        html = b"<p>Short</p><!-- " + b"x" * 100 + b" --><p>Hidden after the comment</p>"
+        result = d.extract(html, "html")
+        assert result.truncated and "Hidden" not in result.segments[0].text
+
+    def test_text_exactly_at_the_limit_is_complete(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
+        assert not d.extract(b"0123456789", "text").truncated
+        assert d.extract(b"0123456789A", "text").truncated
+
+    def test_a_prefix_ending_inside_utf8_is_not_misread_as_cp1252(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 3)  # byte window 6 ends inside "é"
+        result = d.extract("abcdeé and more".encode(), "text")
+        assert result.segments[0].text == "abc" and result.truncated
+        assert "Ã" not in d.decode_text("abcdeé".encode()[:6], partial=True)
+
+    def test_long_xlsx_cells_are_reported(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active.append(["x" * (d.MAX_CELL_CHARS + 5)])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        result = d.extract(buffer.getvalue(), "xlsx")
+        assert result.truncated and any("were cut" in note for note in result.notes)
+        assert len(result.segments[0].text) == d.MAX_CELL_CHARS
+
+    def test_complete_office_files_are_not_truncated(self):
+        assert not d.extract(fx.docx_bytes(), "docx").truncated
+        assert not d.extract(fx.pptx_bytes(), "pptx").truncated
+        assert not d.extract(fx.xlsx_bytes(), "xlsx").truncated
+
+    def test_pptx_slide_cut_is_truncated(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
+        result = d.extract(fx.pptx_bytes(), "pptx")
+        assert result.truncated and any("Slide 1 was cut" in note for note in result.notes)

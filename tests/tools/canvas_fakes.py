@@ -5,8 +5,9 @@
 ``routes`` (endpoint -> response) and record every call, so tests can assert
 the exact requests a tool made (and that it made no others). File downloads go
 through a real ``httpx.AsyncClient`` on a ``MockTransport`` serving
-``downloads`` (URL -> bytes, ``("redirect", location)``, ``("encoded", content_encoding,
-raw_bytes)``, a status code, or an exception).
+``downloads`` (URL -> bytes, ``("redirect", location[, body])``, ``("encoded",
+content_encoding, raw_bytes)``, a status code, or an exception). Request headers
+are kept in ``download_headers`` and redirect bodies that were read in ``bodies_read``.
 """
 
 from __future__ import annotations
@@ -28,10 +29,14 @@ def http_error(status: int, detail: str = "") -> dict[str, str]:
 class _Body(httpx.AsyncByteStream):
     """A response body that arrives in chunks, as from a real connection."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, read_log: list[str] | None = None, url: str = "") -> None:
         self.data = data
+        self.read_log = read_log
+        self.url = url
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self.read_log is not None:
+            self.read_log.append(self.url)
         for start in range(0, len(self.data), 65536):
             yield self.data[start:start + 65536]
 
@@ -42,6 +47,8 @@ class FakeCanvas:
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
         self.downloads: dict[str, Any] = {}
         self.download_log: list[str] = []
+        self.download_headers: dict[str, dict[str, str]] = {}
+        self.bodies_read: list[str] = []
 
     # -- files -------------------------------------------------------------
     def add_file(
@@ -96,6 +103,7 @@ class FakeCanvas:
     def _transport(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.download_log.append(url)
+        self.download_headers[url] = {k.lower(): v for k, v in request.headers.items()}
         answer = self.downloads.get(url)
         if isinstance(answer, Exception):
             raise answer
@@ -103,6 +111,9 @@ class FakeCanvas:
             _tag, encoding, raw = answer  # bytes exactly as sent, with this Content-Encoding
             return httpx.Response(200, headers={"Content-Encoding": encoding}, stream=_Body(raw))
         if isinstance(answer, tuple) and answer[0] == "redirect":
+            if len(answer) == 3:  # a redirect that also carries a body
+                return httpx.Response(302, headers={"Location": answer[1]},
+                                      stream=_Body(answer[2], self.bodies_read, url))
             return httpx.Response(302, headers={"Location": answer[1]})
         if isinstance(answer, int):
             return httpx.Response(answer)

@@ -305,6 +305,16 @@ class TestNoSecretsAndHonestGaps:
         assert "every referenced resource was read in full" not in omitted
         assert "not listed under Could not retrieve" in omitted
 
+    async def test_linked_lookups_are_summaries_not_full_reads(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": '<a href="/courses/1/assignments/12">reading quiz</a>',
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "Reading Quiz" in section(text, "Linked Canvas resources")
+        omitted = section(text, "Not included")
+        assert "Linked assignment 12: title and due date only" in omitted
+        assert "read in full" not in omitted
+
     async def test_links_beyond_the_parser_limit_are_reported(self, canvas, context_tool):
         links = "".join(f'<a href="/courses/1/assignments/{n}">a</a>' for n in range(1000, 1201))
         canvas.routes["/courses/1/assignments/11"] = {**ASSIGNMENT, "description": links}

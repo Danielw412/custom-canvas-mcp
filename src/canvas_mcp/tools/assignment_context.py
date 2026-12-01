@@ -377,6 +377,7 @@ async def _linked_section(context: Context, links: list[CanvasLink], budget: lis
     pages = [link for link in links if link.kind == "page"]
     lookups = [link for link in links if link.kind in ("assignment", "quiz", "discussion")]
     others = [link for link in links if link.kind in ("module", "module_item", "other_canvas")]
+    summarized: list[str] = []
 
     async def read_page(link: CanvasLink) -> str | None:
         slug = link.object_id or ""
@@ -419,6 +420,7 @@ async def _linked_section(context: Context, links: list[CanvasLink], budget: lis
         record = _checked(context, f"Linked {link.kind} {object_id}", path, response)
         if record is None:
             return None
+        summarized.append(f"{link.kind} {object_id}")
         title = record.get("name") or record.get("title") or f"{link.kind} {link.object_id}"
         due = record.get("due_at")
         return (
@@ -433,6 +435,11 @@ async def _linked_section(context: Context, links: list[CanvasLink], budget: lis
         *(look_up(link) for link in lookups[:MAX_LINKED_LOOKUPS]),
     )
     found = [line for line in results if line]
+    if summarized:
+        context.skipped.append(
+            f"Linked {', '.join(summarized)}: title and due date only (read an assignment with "
+            "get_assignment_context, or open the link)"
+        )
     for link in pages[MAX_LINKED_PAGES:] + lookups[MAX_LINKED_LOOKUPS:]:
         found.append(f"- [{link.kind}] {link.url} (not opened: link limit)")
         context.skipped.append(f"Linked {link.kind} {link.url}: not opened (per-call link limit)")

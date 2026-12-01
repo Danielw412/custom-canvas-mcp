@@ -53,10 +53,13 @@ Design properties shared by all four:
 - **Authorization on every read.** File metadata is fetched with the caller's
   token on every call and checked (lock state, download link) before any cached
   bytes or text are reused.
-- **Hardened downloads.** Canvas-origin download link required; HTTPS-only
-  redirects, no loopback/private/link-local/`localhost` targets, at most 5
-  redirects, identity transfer encoding (a compressed reply is inflated by the
-  server under the same cap, so no decompression bomb), byte caps (50 MB; search
+- **Hardened downloads.** Canvas-origin download link required; redirects
+  followed by the server itself (at most 5, each hop HTTPS-only with no
+  loopback/private/link-local/`localhost` target, redirect bodies never read,
+  the Canvas token dropped when a hop leaves the Canvas origin), identity
+  transfer encoding (a compressed reply is inflated by the server under the
+  same cap: no decompression bomb, every gzip member read, a truncated stream
+  is an error), byte caps (50 MB; search
   uses the lower of 20 MB and that limit), a time limit, and no signed URL in
   any output or error. Canvas links shown to
   clients never carry query strings (a `verifier=` would grant access).
@@ -465,22 +468,22 @@ To finish ChatGPT: in ChatGPT (developer mode) add a custom connector of type
 
 Run on this machine (Linux, Python 3.13 venv from `uv.lock`), 2026-12-01.
 
-**Automated (repository suite).** `pytest tests/`: 4869 passed, 30 skipped, 0 failed (8.5 min). Baseline
+**Automated (repository suite).** `pytest tests/`: 4889 passed, 30 skipped, 0 failed (about 10 min). Baseline
 before any change: 4634 passed, 30 skipped. `ruff check src tests`: clean.
 `mypy src`: clean (70 files). `scripts/sync_site_facts.py --check`: current.
 
-217 new tests:
+237 new tests:
 
 | File | Tests | Covers |
 |---|---:|---|
-| `tests/core/test_documents.py` | 64 | type sniffing (magic bytes over uploader type, legacy Office refusal), page-range grammar and windows, PDF pages/labels/selection, OCR auto/force/off/budget/unavailable (fake backend) plus one real-engine OCR run, DOCX headings/bullets/tables/page breaks, PPTX slides/tables/notes, XLSX sheets/values, text encodings, HTML, image pixel cap, zip ratio/size/entry limits, rendering (dpi, long edge, page and byte budgets, PNG→JPEG fallback), structured incomplete status (OCR off on a scan, extraction limit stops instead of returning empty pages) |
+| `tests/core/test_documents.py` | 71 | type sniffing (magic bytes over uploader type, legacy Office refusal), page-range grammar and windows, PDF pages/labels/selection, OCR auto/force/off/budget/unavailable (fake backend) plus one real-engine OCR run, DOCX headings/bullets/tables/page breaks, PPTX slides/tables/notes, XLSX sheets/values, text encodings, HTML, image pixel cap, zip ratio/size/entry limits, rendering (dpi, long edge, page and byte budgets, PNG→JPEG fallback), structured incomplete status (OCR off on a scan, extraction limit stops instead of returning empty pages), truncation flagged exactly where text is dropped (DOCX cut at a space, HTML cut in a comment, long XLSX cells, PPTX slides; not for text exactly at the limit), UTF-8 prefixes not misread as cp1252 |
 | `tests/core/test_doc_workers.py` | 9 | secrets removed in workers, real job in a spawned worker, exception propagation, overrun killed and pool recovered, crash recovered, busy limit, cancelled caller keeps slot and deadline, one crash fails every job on the pool (incl. queued) with `WorkerError`, idempotent pool retirement |
 | `tests/core/test_canvas_links.py` | 7 | classification of Canvas file/page/assignment/quiz/discussion/module links (incl. API and preview forms), external/other-scheme/port handling, anchor text, dedupe, bound, query stripping, malformed URLs, link-limit cut reported (not at exactly 200 or for repeats) |
-| `tests/tools/test_document_tools.py` | 42 | request contracts (`/courses/{c}/files/{f}` vs `/files/{f}`), output and fencing, no signed URL leak, truncation/continuation, ID and argument validation with no requests, access denied/locked/oversized/stream-overrun, download boundaries (loopback, cleartext, storage redirect, loops, off-origin link, transport errors), cache reuse with reauthorization, fresh lock over warm cache, version change, per-credential isolation, cache off; render over a real MCP client (native `ImageContent`, decoded size, no base64 in text, resource links, image files, non-PDF, validation, page limit, fenced labels); resource templates (listing, text, PNG blob), compressed downloads decoded and bounded by the cap, unknown encodings refused, a per-use limit never raises the server limit |
-| `tests/tools/test_search_all_courses.py` | 42 | every content type incl. module-linked pages and attachment text with page numbers, ranking, grouped coverage, fencing and no URL leaks, GET-only, course/type/date filters, concluded courses, file-content opt-out, validation, max results, throttle retry, attachment budget, time limit with partial results, per-credential listing cache, files-only search via links under a date filter, stalled category keeps others, slide titles, local-midnight bounds, unfinished link discovery and module items named under the time limit, a failing course named, course list re-read every search, revoked token and dropped course never served from cache, `CACHE_TTL` expiry, course discovery inside the deadline, fallback pages kept as they arrive, files-only page-discovery gaps, partly scanned attachments, titles-only decks, server download limit |
-| `tests/tools/test_assignment_context.py` | 25 | every section, attachments read and failures listed, linked resources, external links never fetched, GET-only request contract, budgets, skipping attachment text, missing assignment, invalid IDs, quiz settings without questions, discussion prompt and attachments, no signed URLs (both paths), malformed links, failures and omissions both reported, rubric attached but not returned, "Not included" names every omission (attachment text off or truncated, scanned pages without OCR, unopened and unlisted external links, quiz questions) and stays "Nothing" only when all was read, unexpected module/quiz responses reported, a failure never paired with "read in full", links past the parser limit reported |
+| `tests/tools/test_document_tools.py` | 48 | request contracts (`/courses/{c}/files/{f}` vs `/files/{f}`), output and fencing, no signed URL leak, truncation/continuation, ID and argument validation with no requests, access denied/locked/oversized/stream-overrun, download boundaries (loopback, cleartext, storage redirect, loops, off-origin link, transport errors), cache reuse with reauthorization, fresh lock over warm cache, version change, per-credential isolation, cache off; render over a real MCP client (native `ImageContent`, decoded size, no base64 in text, resource links, image files, non-PDF, validation, page limit, fenced labels); resource templates (listing, text, PNG blob), compressed downloads decoded and bounded by the cap, unknown encodings refused, a per-use limit never raises the server limit, truncated gzip refused and never cached, every gzip member read, deflate with or without zlib header, redirect bodies never read, Canvas token not sent to the storage host |
+| `tests/tools/test_search_all_courses.py` | 44 | every content type incl. module-linked pages and attachment text with page numbers, ranking, grouped coverage, fencing and no URL leaks, GET-only, course/type/date filters, concluded courses, file-content opt-out, validation, max results, throttle retry, attachment budget, time limit with partial results, per-credential listing cache, files-only search via links under a date filter, stalled category keeps others, slide titles, local-midnight bounds, unfinished link discovery and module items named under the time limit, a failing course named, course list re-read every search, revoked token and dropped course never served from cache, `CACHE_TTL` expiry, course discovery inside the deadline, fallback pages kept as they arrive, files-only page-discovery gaps, partly scanned attachments, titles-only decks, server download limit, fallback pages not held back by an unrelated stalled category, unreadable fallback pages reported with the real reason |
+| `tests/tools/test_assignment_context.py` | 26 | every section, attachments read and failures listed, linked resources, external links never fetched, GET-only request contract, budgets, skipping attachment text, missing assignment, invalid IDs, quiz settings without questions, discussion prompt and attachments, no signed URLs (both paths), malformed links, failures and omissions both reported, rubric attached but not returned, "Not included" names every omission (attachment text off or truncated, scanned pages without OCR, unopened and unlisted external links, quiz questions) and stays "Nothing" only when all was read, unexpected module/quiz responses reported, a failure never paired with "read in full", links past the parser limit reported, linked assignment/quiz/discussion lookups reported as title and due date only |
 | `tests/security/test_operator_mode.py` | 23 | operator key with/without own token, Bearer form, ordinary keys never borrow, wrong/conflicting/repeated/non-ASCII/non-Bearer credentials, blank token header, no token loaded; startup refusals (partial config, group-readable/missing/empty file, shared key, Entra, server token in HTTP mode) |
-| `tests/test_self_hosted_deploy.py` | 5 | health check requires a real Canvas profile (a 401 reported as text fails), installer is valid bash, keys never on a command line, health failures and readiness timeout are fatal, tunnel env file checked, no secrets in unit files |
+| `tests/test_self_hosted_deploy.py` | 9 | health check requires a real Canvas profile (a 401 reported as text fails), installer is valid bash, keys never on a command line, health failures and readiness timeout are fatal, tunnel env file checked, no secrets in unit files; tunnel env copied privately (refused when readable, no temp file left), wall-clock readiness deadline, port recovered from an older unit, an unusable requested tunnel fails the install, error text containing "User ID:" fails the Canvas check |
 
 Existing guards that the new code had to satisfy: tool annotations and write
 policy coverage, untrusted-content registry (tools and resources), collection-GET
@@ -511,12 +514,13 @@ never reach a request path), text-encoding guard, role counts, manifest equality
 | Boot persistence | both units enabled, lingering on, `tailscale serve` config persistent |
 | ChatGPT tunnel | `tunnel-client` authenticated to the server with its own key, `/readyz` = ready; connecting a ChatGPT workspace is a manual step in ChatGPT |
 | Services under hardening (`ProtectSystem=strict`, `ProtectHome=read-only`, `MemoryMax=2G`) | OCR and rendering work |
-| Rerun of `install.sh` after the final fixes | exit 0: service ready, Canvas returned the profile, tailnet URL healthy, tunnel `/readyz` ready; port remembered (0600 `port` file); a group/world-readable tunnel env file is refused |
+| Rerun of `install.sh` after the final fixes | exit 0: service ready, Canvas returned the profile, tailnet URL healthy, tunnel `/readyz` ready; port remembered (0600 `port` file); tunnel key kept only in the private `tunnel.env` copy; a group/world-readable tunnel env file is refused |
 
-Reviewed in four rounds by an independent agent (design, implementation, and
-two final passes; one was cut short by a usage limit and rerun); every blocker,
-important and minor finding was fixed with a regression test, except worker
-credential isolation (see Known limitations).
+Reviewed in five rounds by an independent agent (design, implementation, two
+final passes, one of them cut short by a usage limit and rerun, and a re-check
+of the final fixes); every blocker, important and minor finding was fixed with
+a regression test that fails without the fix, except worker credential
+isolation (see Known limitations).
 
 
 ## Known limitations

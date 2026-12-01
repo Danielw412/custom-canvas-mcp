@@ -297,13 +297,56 @@ def document_size_limit() -> int:
     return int(get_config().document_max_file_mb * 1024 * 1024)
 
 
-def _content_decoder(encoding: str) -> Any | None:
+class _Inflater:
+    """Inflate a gzip or deflate body within a byte budget.
+
+    Only ``decompress(data, max_length)`` produces output, so no call returns
+    more than one byte past the remaining budget. Every gzip member is read
+    (zero padding after the last is ignored), "deflate" may be zlib-wrapped or
+    raw, and a stream that ends early is an error, never a short file.
+    """
+
+    def __init__(self, encoding: str) -> None:
+        self.gzip = encoding in ("gzip", "x-gzip")
+        self.wbits = zlib.MAX_WBITS | 16 if self.gzip else zlib.MAX_WBITS
+        self.decoder = zlib.decompressobj(self.wbits)
+        self.started = False
+
+    def feed(self, data: bytes, room: int) -> bytes:
+        """Inflate ``data``. Returns more than ``room`` bytes only to signal overflow."""
+        out = bytearray()
+        while data:
+            if self.decoder.eof:
+                if not self.gzip or not data.strip(b"\0"):
+                    return bytes(out)  # bytes after a deflate stream, or gzip zero padding
+                self.decoder = zlib.decompressobj(self.wbits)  # the next gzip member
+            try:
+                out += self.decoder.decompress(data, room - len(out) + 1)
+            except zlib.error:
+                if self.started or self.gzip or self.wbits < 0:
+                    raise
+                # "deflate" sent without the zlib header (raw deflate).
+                self.wbits = -zlib.MAX_WBITS
+                self.decoder = zlib.decompressobj(self.wbits)
+                continue
+            self.started = True
+            if len(out) > room:
+                return bytes(out)
+            data = self.decoder.unused_data if self.decoder.eof else self.decoder.unconsumed_tail
+        return bytes(out)
+
+    def finish(self) -> None:
+        if not self.decoder.eof:
+            raise FileAccessError("The download ended before its compressed data was complete.")
+
+
+def _content_decoder(encoding: str) -> _Inflater | None:
     """A bounded decoder for a Content-Encoding, None for identity."""
     encoding = encoding.strip().lower()
     if encoding in ("", "identity"):
         return None
     if encoding in ("gzip", "x-gzip", "deflate"):
-        return zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib framing
+        return _Inflater(encoding)
     raise FileAccessError("The download used a compression this server does not accept; refused.")
 
 
@@ -340,38 +383,51 @@ async def download_file(file: CanvasFile, max_bytes: int | None = None) -> bytes
 
     buffer = bytearray()
 
+    def take(chunk: bytes) -> None:
+        if len(buffer) + len(chunk) > limit:
+            raise FileAccessError(
+                f"The file is larger than this server's {limit / 1048576:.0f} MB "
+                "limit for document processing."
+            )
+        buffer.extend(chunk)
+
+    async def read_body(response: httpx.Response) -> None:
+        # identity was asked for. A server that compresses anyway is decoded
+        # here, never by HTTPX, so the cap bounds the inflated size as well.
+        decoder = _content_decoder(response.headers.get("content-encoding", ""))
+        try:
+            async for raw in response.aiter_raw(chunk_size=65536):
+                take(raw if decoder is None else decoder.feed(raw, limit - len(buffer)))
+            if decoder is not None:
+                decoder.finish()
+        except zlib.error as exc:
+            raise FileAccessError("The download's compressed data was corrupt.") from exc
+
     async def fetch() -> None:
         async with canvas_file_download_client() as client:
+            # Checked on every hop (HTTPS, no private addresses).
             client.event_hooks["request"].append(_guard_hop)
-            client.max_redirects = MAX_REDIRECTS
-            # identity: no transfer compression is asked for. A server that
-            # compresses anyway is decoded here, never by HTTPX, so the byte
-            # cap bounds the decompressed size too (no decompression bomb).
-            async with client.stream(
-                "GET", download_url, follow_redirects=True, headers={"Accept-Encoding": "identity"}
-            ) as response:
-                if response.status_code >= 400:
-                    raise FileAccessError(
-                        f"Downloading the file failed (HTTP {response.status_code})."
-                    )
-                decoder = _content_decoder(response.headers.get("content-encoding", ""))
-
-                def take(chunk: bytes) -> None:
-                    if len(buffer) + len(chunk) > limit:
-                        raise FileAccessError(
-                            f"The file is larger than this server's {limit / 1048576:.0f} MB "
-                            "limit for document processing."
-                        )
-                    buffer.extend(chunk)
-
+            request = client.build_request("GET", download_url, headers={"Accept-Encoding": "identity"})
+            # Redirects are followed here, not by HTTPX: it would read each
+            # redirect's whole body into memory, outside the byte cap.
+            for _hop in range(MAX_REDIRECTS + 1):
+                response = await client.send(request, stream=True, follow_redirects=False)
                 try:
-                    async for raw in response.aiter_raw(chunk_size=65536):
-                        # At most one byte past the cap is ever inflated.
-                        take(raw if decoder is None else decoder.decompress(raw, limit - len(buffer) + 1))
-                    if decoder is not None:
-                        take(decoder.flush(limit - len(buffer) + 1))
-                except zlib.error as exc:
-                    raise FileAccessError("The download's compressed data was corrupt.") from exc
+                    if response.next_request is not None:
+                        # HTTPX builds the next hop (and drops the Authorization
+                        # header when it leaves the Canvas origin); the redirect's
+                        # own body is never read.
+                        request = response.next_request
+                        continue
+                    if not 200 <= response.status_code < 300:
+                        raise FileAccessError(
+                            f"Downloading the file failed (HTTP {response.status_code})."
+                        )
+                    await read_body(response)
+                    return
+                finally:
+                    await response.aclose()
+            raise FileAccessError("The file download redirected too many times.")
 
     try:
         await asyncio.wait_for(fetch(), timeout=max(30, config.api_timeout * 4))

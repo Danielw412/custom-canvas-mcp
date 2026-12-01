@@ -432,26 +432,16 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
             ))
         done.add("syllabus")
 
-    jobs = []
-    if "assignments" in read:
-        jobs.append(assignments())
-    if "pages" in read:
-        jobs.append(pages())
-    # Modules are also read for pages: where the Pages tab is disabled for
-    # students, module items are the only route to a course's pages.
-    if "modules" in read or "pages" in read:
-        jobs.append(modules())
-    if "announcements" in read:
-        jobs.append(topics(True))
-    if "discussions" in read:
-        jobs.append(topics(False))
-    if "files" in read:
-        jobs.append(files_list())
-    await asyncio.gather(*jobs)
-
-    if "pages" in read and not pages_list_failed:
-        done.add("pages")
-    if "pages" in read and pages_list_failed:
+    async def pages_with_fallback(modules_job: asyncio.Future[None] | None) -> None:
+        await pages()
+        if not pages_list_failed:
+            done.add("pages")
+            return
+        # Where the Pages tab is disabled for students, module items are the
+        # only route to a course's pages: as soon as modules are read (not
+        # after every other category), read the pages they link.
+        if modules_job is not None:
+            await modules_job
         reason = _short_reason(pages_list_failed[0])
         slugs = [slug for slug in module_pages if not path_segment_error("page", slug)][:MAX_MODULE_PAGES]
         if not slugs:
@@ -460,29 +450,61 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                 note("Pages", pages_list_failed[0])
             else:  # pages were read only to find the files they link to
                 coverage.problem(f"Pages list {reason}; files linked only from course pages may be missing", code)
+            return
+        failures: list[str] = []
+
+        async def fallback_page(slug: str) -> bool:
+            result = await _read_page(course_id, slug, deadline)
+            if isinstance(result, dict) and result.get("url"):
+                # Emitted on arrival: a stalled sibling cannot hold it back.
+                emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
+                return True
+            failures.append(result if isinstance(result, str) else "unexpected response from Canvas")
+            return False
+
+        pages_read = sum(await asyncio.gather(*(fallback_page(slug) for slug in slugs)))
+        done.add("pages")
+        why = ", ".join(sorted({_short_reason(error) for error in failures}))
+        if pages_read == 0:
+            consequence = "pages not searched" if "pages" in types else "files linked only from pages may be missing"
+            coverage.problem(
+                f"Pages list {reason}, and none of the {len(slugs)} pages linked from modules could be read "
+                f"({why}); {consequence}",
+                code,
+            )
+            return
+        if "pages" in types:
+            coverage.problem(f"Pages list {reason}; searched the pages linked from modules instead", code)
         else:
-            async def fallback_page(slug: str) -> bool:
-                result = await _read_page(course_id, slug, deadline)
-                if isinstance(result, dict) and result.get("url"):
-                    # Emitted on arrival: a stalled sibling cannot hold it back.
-                    emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
-                    return True
-                return False
+            coverage.problem(
+                f"Pages list {reason}; files linked from pages were found only through pages linked from modules",
+                code,
+            )
+        if failures:
+            coverage.problem(f"Some pages linked from modules could not be read ({why})", code)
+        if len(module_pages) > MAX_MODULE_PAGES:
+            coverage.problem(f"Only the first {MAX_MODULE_PAGES} module pages were read", code)
 
-            pages_read = sum(await asyncio.gather(*(fallback_page(slug) for slug in slugs)))
-            done.add("pages")
-            if "pages" in types:
-                coverage.problem(f"Pages list {reason}; searched the pages linked from modules instead", code)
-            else:
-                coverage.problem(
-                    f"Pages list {reason}; files linked from pages were found only through pages linked from modules",
-                    code,
-                )
-            if pages_read < len(slugs):
-                coverage.problem("Some module pages could not be read (locked or unpublished)", code)
-            if len(module_pages) > MAX_MODULE_PAGES:
-                coverage.problem(f"Only the first {MAX_MODULE_PAGES} module pages were read", code)
-
+    jobs: list[Any] = []
+    modules_job: asyncio.Future[None] | None = None
+    if "modules" in read or "pages" in read:
+        modules_job = asyncio.ensure_future(modules())
+        jobs.append(modules_job)
+    if "pages" in read:
+        jobs.append(pages_with_fallback(modules_job))
+    if "assignments" in read:
+        jobs.append(assignments())
+    if "announcements" in read:
+        jobs.append(topics(True))
+    if "discussions" in read:
+        jobs.append(topics(False))
+    if "files" in read:
+        jobs.append(files_list())
+    try:
+        await asyncio.gather(*jobs)
+    finally:
+        if modules_job is not None and not modules_job.done():
+            modules_job.cancel()
 
 
 # ---------------------------------------------------------------------------

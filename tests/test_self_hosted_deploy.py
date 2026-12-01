@@ -25,6 +25,10 @@ def test_canvas_check_requires_a_real_profile():
     assert failure(revoked, False).startswith("Error fetching your profile")
     assert failure("Your Canvas profile:\n\nUser ID: 42", True) is not None
     assert failure("", False) == "no profile in the reply (0 chars)"
+    # An error whose details happen to contain a "User ID:" line still fails.
+    tricky = "Error fetching your profile: HTTP error: 401\nUser ID: 42\n"
+    assert failure(tricky, False) is not None
+    assert failure("Note\nYour Canvas profile:\n\nUser ID: 42\n", False) is not None
 
 
 def test_installer_is_valid_bash():
@@ -42,7 +46,8 @@ def test_installer_fails_loudly():
     script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     assert "exit $status" in script and "|| true" not in script.split('say "Health"', 1)[1]
     assert "did not answer" in script  # readiness timeout is fatal
-    assert "require_private \"$tunnel_env\"" in script
+    assert 'import_secret_file "$tunnel_env" "$TUNNEL_ENV_FILE"' in script
+    assert 'require_private "$TUNNEL_ENV_FILE"' in script
 
 
 def test_units_hold_no_secrets():
@@ -53,3 +58,53 @@ def test_units_hold_no_secrets():
                 assert not re.search(r"(?i)token|key|secret|password", line), (unit.name, line)
             if line.startswith("ExecStart"):
                 assert not re.search(r"(?i)bearer|sk-|--token|--key", line), (unit.name, line)
+
+
+def _installer_functions(*names: str) -> str:
+    script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    return "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}$", script, re.M | re.S).group(0) for name in names)
+
+
+def _bash(functions: str, command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", "-c", f"set -euo pipefail\n{functions}\n{command}"], cwd=cwd,
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_tunnel_env_is_copied_privately_and_refused_when_readable(tmp_path):
+    functions = _installer_functions("require_private", "import_secret_file")
+    source = tmp_path / "tunnel.env"
+    source.write_text("CONTROL_PLANE_API_KEY=example\n", encoding="utf-8")
+    source.chmod(0o644)
+    refused = _bash(functions, f"import_secret_file '{source}' '{tmp_path}/copy.env'", tmp_path)
+    assert refused.returncode == 1 and "readable by other users" in refused.stderr
+    assert not (tmp_path / "copy.env").exists()
+    source.chmod(0o600)
+    copied = _bash(functions, f"import_secret_file '{source}' '{tmp_path}/copy.env'", tmp_path)
+    assert copied.returncode == 0
+    copy = tmp_path / "copy.env"
+    assert copy.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+    assert copy.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["copy.env", "tunnel.env"]  # no temp file left
+
+
+def test_readiness_waits_by_wall_clock(tmp_path):
+    functions = _installer_functions("wait_until")
+    result = _bash(functions, "start=$SECONDS; wait_until 2 false && exit 9; echo $((SECONDS - start))", tmp_path)
+    assert result.returncode == 0 and int(result.stdout.strip()) <= 4
+
+
+def test_old_unit_port_is_recovered_on_upgrade(tmp_path):
+    unit = (DEPLOY / "canvas-mcp.service").read_text(encoding="utf-8").replace("@PORT@", "8801")
+    (tmp_path / "canvas-mcp.service").write_text(unit, encoding="utf-8")
+    script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    recover = re.search(r"saved_port=\"\$\(sed -n '([^']+)'", script).group(1)
+    result = subprocess.run(["sed", "-n", recover, str(tmp_path / "canvas-mcp.service")],
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "8801"
+
+
+def test_a_requested_tunnel_that_cannot_run_fails_the_install():
+    script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    assert 'tunnel_error="tunnel-client not found' in script
+    assert 'tunnel_error="half configured' in script
+    assert 'echo "FAIL ChatGPT tunnel: $tunnel_error"' in script

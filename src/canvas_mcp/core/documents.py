@@ -329,7 +329,8 @@ class Extraction:
     notes: list[str] = field(default_factory=list)
     ocr_pages: list[int] = field(default_factory=list)
     ocr_backend: str | None = None
-    #: The server's extraction limit cut the text short.
+    #: Set by each extractor when it actually discarded text or skipped units
+    #: at the server's limits (with a note saying where).
     truncated: bool = False
 
     @property
@@ -451,6 +452,7 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
     budget = ocr_budget
     skipped_for_budget: list[int] = []
     produced = 0
+    truncated = False
 
     with _PDFIUM_LOCK:
         document = _open_pdf(data)
@@ -460,6 +462,7 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
             notes.extend(range_notes)
             for number in selected:
                 if produced >= MAX_EXTRACTED_CHARS:
+                    truncated = True
                     notes.append(
                         f"Stopped after page {segments[-1].number}: the extracted text "
                         "reached the server limit. Request later pages separately."
@@ -472,15 +475,20 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
                         text = textpage.get_text_bounded()
                     finally:
                         textpage.close()
-                    text = _clean_lines(text)[: MAX_EXTRACTED_CHARS - produced]
+                    full = _clean_lines(text)
+                    text = full[: MAX_EXTRACTED_CHARS - produced]
+                    cut = len(text) < len(full)
+                    if cut:
+                        truncated = True
+                        notes.append(f"Page {number} was cut at the server's extraction limit.")
                     label = _pdf_page_label(document, number - 1)
                     heading = f"Page {number}"
                     if label and label != str(number):
                         heading += f" (printed label {label})"
                     segment = Segment(number=number, heading=heading, text=text, method="text layer")
-                    wants_ocr = ocr_mode == "force" or (
+                    wants_ocr = not cut and (ocr_mode == "force" or (
                         ocr_mode == "auto" and _letters(text) < SPARSE_TEXT_THRESHOLD
-                    )
+                    ))
                     if ocr_mode == "off" and not text.strip():
                         segment.note = "no text layer (likely scanned); OCR was turned off for this call"
                     if wants_ocr:
@@ -498,7 +506,7 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
             document.close()
 
     extraction = Extraction(
-        kind="pdf", unit="page", total_units=total, segments=segments, notes=notes
+        kind="pdf", unit="page", total_units=total, segments=segments, notes=notes, truncated=truncated
     )
     _apply_ocr(extraction, pending_ocr, ocr_mode)
     if skipped_for_budget:
@@ -684,12 +692,14 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
     pages_text: list[list[str]] = [[]]
     produced = 0
     breaks = 0
+    cut = False
 
     def page_has_content() -> bool:
         return any(line.strip() for line in pages_text[-1])
 
     for block in _docx_blocks(document.element.body):
         if produced >= MAX_EXTRACTED_CHARS:
+            cut = True  # blocks remain unread
             break
         if block.tag == f"{_W}tbl":
             lines = _docx_table_lines(block)
@@ -703,6 +713,7 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
             if fragment is _PAGE_BREAK:
                 if "".join(line).strip():
                     pages_text[-1].append(prefix + "".join(line).strip())
+                    produced += len(pages_text[-1][-1])
                     prefix = ""
                 line = []
                 # Word writes an explicit break and then a rendered break for
@@ -712,7 +723,9 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
                     breaks += 1
                 continue
             line.append(fragment)
-        text = "".join(line).strip()[: max(0, MAX_EXTRACTED_CHARS - produced)]
+        full = "".join(line).strip()
+        text = full[: max(0, MAX_EXTRACTED_CHARS - produced)]
+        cut = cut or len(text) < len(full)
         if text:
             pages_text[-1].append(prefix + text)
             produced += len(text)
@@ -729,6 +742,8 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         return Extraction(
             kind="docx", unit=None, total_units=None,
             segments=[Segment(number=None, heading="Document", text=text, method="docx")],
+            notes=["The document was cut at the server's extraction limit."] if cut else [],
+            truncated=cut,
         )
 
     total = len(pages_text)
@@ -743,9 +758,11 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         "Word page numbers come from the page breaks saved in the file by the "
         "last program that laid it out; they can differ slightly from a printout."
     )
-    if produced >= MAX_EXTRACTED_CHARS:
-        notes.append("The document was cut at the server's extraction limit.")
-    return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes)
+    # Text stops on the last page read, so only a selection reaching it is cut.
+    truncated = cut and total in selected
+    if truncated:
+        notes.append(f"The document was cut at the server's extraction limit on page {total}; later pages were not read.")
+    return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes, truncated=truncated)
 
 
 def _pptx_shape_lines(shape: Any, lines: list[str], skip_id: int | None, counters: dict[str, int]) -> None:
@@ -810,8 +827,10 @@ def _extract_pptx(data: bytes, pages: str | None) -> Extraction:
     selected, notes = parse_page_ranges(pages, total, "slide")
     segments = []
     produced = 0
+    truncated = False
     for number in selected:
         if produced >= MAX_EXTRACTED_CHARS:
+            truncated = True
             notes.append(f"Stopped before slide {number}: the server's extraction limit was reached.")
             break
         slide = slides[number - 1]
@@ -834,10 +853,14 @@ def _extract_pptx(data: bytes, pages: str | None) -> Extraction:
             if notes_text.strip():
                 lines.extend(["", "Speaker notes:", notes_text])
         heading = f"Slide {number}" + (f": {title.splitlines()[0][:150]}" if title.strip() else "")
-        slide_text = _clean_lines("\n".join(lines))[: MAX_EXTRACTED_CHARS - produced]
+        full = _clean_lines("\n".join(lines))
+        slide_text = full[: MAX_EXTRACTED_CHARS - produced]
+        if len(slide_text) < len(full):
+            truncated = True
+            notes.append(f"Slide {number} was cut at the server's extraction limit.")
         produced += len(slide_text)
         segments.append(Segment(number=number, heading=heading, text=slide_text, method="pptx"))
-    return Extraction(kind="pptx", unit="slide", total_units=total, segments=segments, notes=notes)
+    return Extraction(kind="pptx", unit="slide", total_units=total, segments=segments, notes=notes, truncated=truncated)
 
 
 def _cell_text(value: Any) -> str:
@@ -855,7 +878,7 @@ def _cell_text(value: Any) -> str:
         if value.is_integer() and abs(value) < 1e15:
             return str(int(value))
         return format(value, ".10g")
-    return str(value)[:MAX_CELL_CHARS].replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
 def _extract_xlsx(data: bytes, pages: str | None) -> Extraction:
@@ -874,6 +897,7 @@ def _extract_xlsx(data: bytes, pages: str | None) -> Extraction:
         selected, notes = parse_page_ranges(pages, total, "sheet")
         segments = []
         produced = 0
+        cells_cut = stopped = False
         for number in selected:
             sheet = sheets[number - 1]
             rows: list[str] = []
@@ -884,7 +908,13 @@ def _extract_xlsx(data: bytes, pages: str | None) -> Extraction:
                     values.pop()
                 if not values:
                     continue
-                line = "\t".join(values)[:MAX_ROW_CHARS]
+                if any(len(value) > MAX_CELL_CHARS for value in values):
+                    cells_cut = True
+                    values = [value[:MAX_CELL_CHARS] for value in values]
+                line = "\t".join(values)
+                if len(line) > MAX_ROW_CHARS:
+                    cells_cut = True
+                    line = line[:MAX_ROW_CHARS]
                 rows.append(line)
                 produced += len(line)
                 if len(rows) >= MAX_SHEET_ROWS or produced > MAX_EXTRACTED_CHARS:
@@ -896,26 +926,40 @@ def _extract_xlsx(data: bytes, pages: str | None) -> Extraction:
                 text="\n".join(rows), method="xlsx (cell values)", note=note,
             ))
             if produced > MAX_EXTRACTED_CHARS:
-                notes.append("Stopped at the server's extraction limit; request later sheets separately.")
+                if number != selected[-1]:
+                    stopped = True
+                    notes.append("Stopped at the server's extraction limit; request later sheets separately.")
                 break
+        if cells_cut:
+            notes.append(
+                f"Cells longer than {MAX_CELL_CHARS:,} characters and rows longer than "
+                f"{MAX_ROW_CHARS:,} were cut."
+            )
         notes.append(
             "Formulas are shown as the values last saved in the file; a cell whose "
             "value was never calculated appears empty."
         )
-        return Extraction(kind="xlsx", unit="sheet", total_units=total, segments=segments, notes=notes)
+        return Extraction(kind="xlsx", unit="sheet", total_units=total, segments=segments, notes=notes,
+                          truncated=cells_cut or stopped)
     finally:
         workbook.close()
 
 
-def decode_text(data: bytes) -> str:
-    """Decode text bytes: BOM, then strict UTF-8, then Windows-1252."""
+def decode_text(data: bytes, *, partial: bool = False) -> str:
+    """Decode text bytes: BOM, then strict UTF-8, then Windows-1252.
+
+    ``partial``: ``data`` is a prefix of a longer file, so it may end inside a
+    UTF-8 sequence; that incomplete tail does not make the file Windows-1252.
+    """
     if data.startswith(codecs.BOM_UTF8):
         return data[len(codecs.BOM_UTF8):].decode("utf-8", errors="replace")
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return data.decode("utf-16", errors="replace")
     try:
         return data.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        if partial and exc.reason == "unexpected end of data" and exc.start >= len(data) - 3:
+            return data[: exc.start].decode("utf-8")
         return data.decode("cp1252", errors="replace")
 
 
@@ -927,18 +971,27 @@ def _single_unit(pages: str | None, kind: str) -> None:
         )
 
 
+_CUT_NOTE = "The file was cut at the server's extraction limit."
+
+
 def _extract_text(data: bytes, pages: str | None) -> Extraction:
     _single_unit(pages, "text")
-    text = _clean_lines(decode_text(data[: MAX_EXTRACTED_CHARS * 2]))
+    window = MAX_EXTRACTED_CHARS * 2
+    text = _clean_lines(decode_text(data[:window], partial=len(data) > window))
+    truncated = len(data) > window or len(text) > MAX_EXTRACTED_CHARS
     return Extraction(kind="text", unit=None, total_units=None,
-                      segments=[Segment(None, "Document", text[:MAX_EXTRACTED_CHARS], "plain text")])
+                      segments=[Segment(None, "Document", text[:MAX_EXTRACTED_CHARS], "plain text")],
+                      notes=[_CUT_NOTE] if truncated else [], truncated=truncated)
 
 
 def _extract_html(data: bytes, pages: str | None) -> Extraction:
     _single_unit(pages, "html")
-    text = strip_html_tags(decode_text(data[: MAX_EXTRACTED_CHARS * 4]))
+    window = MAX_EXTRACTED_CHARS * 4
+    text = _clean_lines(strip_html_tags(decode_text(data[:window], partial=len(data) > window)))
+    truncated = len(data) > window or len(text) > MAX_EXTRACTED_CHARS
     return Extraction(kind="html", unit=None, total_units=None,
-                      segments=[Segment(None, "Document", _clean_lines(text)[:MAX_EXTRACTED_CHARS], "html")])
+                      segments=[Segment(None, "Document", text[:MAX_EXTRACTED_CHARS], "html")],
+                      notes=[_CUT_NOTE] if truncated else [], truncated=truncated)
 
 
 def open_image(data: bytes) -> Any:
@@ -993,11 +1046,7 @@ def extract(
     if ocr_mode not in VALID_OCR_MODES:
         raise DocumentError(f"ocr must be one of auto, force, off (got {ocr_mode!r}).")
     budget = get_config().ocr_max_pages if ocr_budget is None else max(0, ocr_budget)
-    extraction = _extract_kind(data, kind, pages, ocr_mode, budget)
-    # Every format stops at MAX_EXTRACTED_CHARS; reaching it means text is missing.
-    if sum(len(segment.text) for segment in extraction.segments) >= MAX_EXTRACTED_CHARS:
-        extraction.truncated = True
-    return extraction
+    return _extract_kind(data, kind, pages, ocr_mode, budget)
 
 
 def _extract_kind(data: bytes, kind: str, pages: str | None, ocr_mode: str, budget: int) -> Extraction:

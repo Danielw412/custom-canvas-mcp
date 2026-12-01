@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import gzip
 import io
+import zlib
 from unittest.mock import AsyncMock
 
 import httpx
@@ -214,19 +215,62 @@ class TestDownloadBoundaries:
             decoder = real(encoding)
 
             class Watch:
-                def decompress(self, data, max_length):
-                    out = decoder.decompress(data, max_length)
+                def feed(self, data, room):
+                    out = decoder.feed(data, room)
                     peak.append(len(out))
                     return out
 
-                def flush(self, length):
-                    return decoder.flush(length)
+                def finish(self):
+                    decoder.finish()
             return Watch()
 
         monkeypatch.setattr(canvas_files, "_content_decoder", watched)
         result = await self._run(canvas, mcp)
         assert result.startswith("Error:") and "1 MB limit" in result
         assert max(peak) <= 1024 * 1024 + 1  # never inflated past the cap
+
+    async def test_truncated_compressed_download_is_an_error(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5)
+        whole = gzip.compress(b"The complete lab notes " * 200)
+        canvas.downloads[record["url"]] = ("encoded", "gzip", whole[: len(whole) // 2])
+        result = await self._run(canvas, mcp)
+        assert result.startswith("Error:") and "ended before" in result
+        assert canvas_files._cache._items == {}  # nothing partial was cached
+
+    async def test_every_gzip_member_is_read(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5, content_type="text/plain")
+        body = gzip.compress(b"First member. ") + gzip.compress(b"Second member.")
+        canvas.downloads[record["url"]] = ("encoded", "gzip", body)
+        result = await self._run(canvas, mcp)
+        assert "First member." in result and "Second member." in result
+
+    @pytest.mark.parametrize("wbits", [15, -15], ids=["zlib", "raw"])
+    async def test_deflate_with_or_without_zlib_header(self, canvas, mcp, wbits):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5, content_type="text/plain")
+        packer = zlib.compressobj(wbits=wbits)
+        canvas.downloads[record["url"]] = ("encoded", "deflate", packer.compress(b"Deflated notes") + packer.flush())
+        assert "Deflated notes" in await self._run(canvas, mcp)
+
+    async def test_redirect_bodies_are_never_read(self, canvas, mcp, monkeypatch):
+        monkeypatch.setenv("DOCUMENT_MAX_FILE_MB", "1")
+        reset_config()
+        record = canvas.add_file(7, PDF, "a.pdf", course_id=5)
+        storage = "https://inst-fs.example.net/files/abc?sig=xyz"
+        canvas.downloads[record["url"]] = ("redirect", storage, b"x" * (3 * 1024 * 1024))
+        canvas.downloads[storage] = PDF
+        result = await self._run(canvas, mcp)
+        assert "Week 3 worksheet" in result
+        assert canvas.bodies_read == []
+
+    async def test_canvas_token_is_not_sent_to_another_host(self, canvas, mcp):
+        record = canvas.add_file(7, PDF, "a.pdf", course_id=5)
+        storage = "https://inst-fs.example.net/files/abc?sig=xyz"
+        canvas.downloads[record["url"]] = ("redirect", storage)
+        canvas.downloads[storage] = PDF
+        await self._run(canvas, mcp)
+        assert "authorization" in canvas.download_headers[record["url"]]
+        assert "authorization" not in canvas.download_headers[storage]
+        assert canvas.download_headers[storage].get("accept-encoding") == "identity"
 
     async def test_unknown_content_encoding_refused(self, canvas, mcp):
         record = canvas.add_file(7, b"", "a.txt", course_id=5)
