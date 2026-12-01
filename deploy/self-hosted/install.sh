@@ -30,7 +30,13 @@ valid_port() {
 }
 # The port is remembered, so a plain rerun never moves the service back to 8800.
 # A missing or unreadable record falls back to the installed unit's port.
-saved_port="$(head -c 16 "$CONFIG/port" 2>/dev/null | tr -d '\n' || true)"
+# Read byte-exactly: the file must be just the digits (and a newline).
+saved_port="$(python3 -c 'import re, sys
+try:
+    m = re.fullmatch(rb"([0-9]{1,5})\n?", open(sys.argv[1], "rb").read(16))
+except OSError:
+    m = None
+print(m.group(1).decode() if m else "")' "$CONFIG/port")"
 valid_port "$saved_port" || saved_port=""
 if [[ -z "$saved_port" && -f "$UNITS/canvas-mcp.service" ]]; then
   saved_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$UNITS/canvas-mcp.service" | head -n 1)"

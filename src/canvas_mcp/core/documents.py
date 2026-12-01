@@ -727,7 +727,11 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         for fragment in fragments:
             if fragment is _PAGE_BREAK:
                 if "".join(line).strip():
-                    add(prefix + "".join(line).strip())
+                    if not add(prefix + "".join(line).strip()):
+                        # Nothing after the cut is read, not even this page
+                        # break: the clipped page stays the last page.
+                        line = []
+                        break
                     prefix = ""
                 line = []
                 # Word writes an explicit break and then a rendered break for

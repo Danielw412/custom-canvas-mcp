@@ -487,6 +487,39 @@ class TestTruncationIsExplicit:
         result = d.extract(buffer.getvalue(), "docx")
         assert result.truncated and "after the break" not in "".join(s.text for s in result.segments)
 
+    def test_a_cut_just_before_an_inline_break_keeps_the_clipped_page_last(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        run = document.add_paragraph().add_run("z" * 60)
+        run.add_break(docx.enum.text.WD_BREAK.PAGE)
+        run.add_text("second page")
+        document.add_page_break()
+        document.add_paragraph("third page")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 40)  # page 1 itself is clipped
+        result = d.extract(buffer.getvalue(), "docx")
+        assert result.truncated
+        # No page break was read before the cut, so the text is one unpaged document.
+        assert result.unit is None and result.segments[0].heading == "Document"
+        assert "second page" not in result.segments[0].text
+
+    def test_a_clipped_first_page_is_never_called_complete(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("intro")
+        document.add_page_break()
+        run = document.add_paragraph().add_run("w" * 60)
+        run.add_break(docx.enum.text.WD_BREAK.PAGE)
+        run.add_text("after")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 30)  # page 2 is clipped
+        result = d.extract(buffer.getvalue(), "docx", pages="2")
+        assert result.selected == [2] and result.truncated
+
     def test_open_range_past_the_end_selects_nothing_rather_than_erroring(self):
         assert d.parse_page_ranges("1,3-", 2, "page")[0] == [1]
         with pytest.raises(d.DocumentError, match="selects none"):

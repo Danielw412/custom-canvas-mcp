@@ -119,8 +119,9 @@ def _port_block() -> str:
 
 @pytest.mark.parametrize(
     ("record", "expected"),
-    [(b"8801\n", "8801"), (b"bad\n", "8802"), (b"999999\n", "8802"), (b"\xff\xfe", "8802"), (None, "8802")],
-    ids=["valid", "text", "out-of-range", "binary", "missing"],
+    [(b"8801\n", "8801"), (b"bad\n", "8802"), (b"999999\n", "8802"), (b"\xff\xfe", "8802"),
+     (b"88\x0001\n", "8802"), (b"8801\n8803\n", "8802"), (None, "8802")],
+    ids=["valid", "text", "out-of-range", "binary", "nul-inside", "two-lines", "missing"],
 )
 def test_saved_port_or_the_units_port(tmp_path, record, expected):
     config, units = tmp_path / "config", tmp_path / "units"
