@@ -29,6 +29,7 @@ saved_port="$(cat "$CONFIG/port" 2>/dev/null || true)"
 if [[ -z "$saved_port" && -f "$UNITS/canvas-mcp.service" ]]; then
   saved_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$UNITS/canvas-mcp.service" | head -n 1)"
 fi
+[[ "$saved_port" =~ ^[0-9]+$ ]] || saved_port=""  # an unreadable record is ignored
 PORT="${CANVAS_MCP_PORT:-${saved_port:-8800}}"
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "CANVAS_MCP_PORT must be a number" >&2; exit 2; }
 TUNNEL_CLIENT="${TUNNEL_CLIENT:-/usr/local/bin/tunnel-client}"

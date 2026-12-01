@@ -409,6 +409,27 @@ class TestTruncationIsExplicit:
         assert result.truncated and result.incomplete
         assert "cut at the server's extraction limit" in " ".join(result.notes)
 
+    def test_docx_pages_after_the_cut_are_reported_not_called_missing(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("One")
+        document.add_page_break()
+        document.add_paragraph("Page two very long")
+        document.add_page_break()
+        document.add_paragraph("Three")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 12)  # stops inside page 2
+        early = d.extract(buffer.getvalue(), "docx", pages="1")
+        assert not early.truncated and "One" in early.segments[0].text
+        mixed = d.extract(buffer.getvalue(), "docx", pages="1,3")
+        assert mixed.truncated and mixed.selected == [1]
+        assert any("page count is incomplete" in note for note in mixed.notes)
+        assert not any("past" in note for note in mixed.notes)
+        with pytest.raises(d.DocumentError, match="page 3 was not read"):
+            d.extract(buffer.getvalue(), "docx", pages="3")
+
     def test_html_cut_inside_a_comment_is_truncated(self, monkeypatch):
         monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
         html = b"<p>Short</p><!-- " + b"x" * 100 + b" --><p>Hidden after the comment</p>"

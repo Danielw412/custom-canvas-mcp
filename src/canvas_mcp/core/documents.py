@@ -747,7 +747,23 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         )
 
     total = len(pages_text)
+    reaches_cut = False
+    if cut:
+        # Reading stopped on page ``total``, so the real page count is unknown:
+        # a request for a later page is cut content, not a page "past the end".
+        if not pages or str(pages).strip().lower() == "all":
+            reaches_cut = True
+        else:
+            wanted, _ = parse_page_ranges(pages, total + 100_000, "page")
+            reaches_cut = wanted[-1] >= total
+            if wanted[0] > total:
+                raise DocumentError(
+                    f"Only pages 1-{total} of this Word document fit within the server's "
+                    f"extraction limit; page {wanted[0]} was not read."
+                )
     selected, notes = parse_page_ranges(pages, total, "page")
+    if cut:
+        notes = []  # "past the end" would be wrong: the document continues
     segments = [
         Segment(
             number=n, heading=f"Page {n}", text=_clean_lines("\n".join(pages_text[n - 1])), method="docx"
@@ -758,10 +774,14 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         "Word page numbers come from the page breaks saved in the file by the "
         "last program that laid it out; they can differ slightly from a printout."
     )
-    # Text stops on the last page read, so only a selection reaching it is cut.
-    truncated = cut and total in selected
+    # Text stops on page ``total``; a selection that reaches it (or asks for
+    # later pages) is missing content.
+    truncated = reaches_cut
     if truncated:
-        notes.append(f"The document was cut at the server's extraction limit on page {total}; later pages were not read.")
+        notes.append(
+            f"The document was cut at the server's extraction limit on page {total}; "
+            "later pages were not read, so the page count is incomplete."
+        )
     return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes, truncated=truncated)
 
 
