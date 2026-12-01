@@ -5,7 +5,8 @@
 ``routes`` (endpoint -> response) and record every call, so tests can assert
 the exact requests a tool made (and that it made no others). File downloads go
 through a real ``httpx.AsyncClient`` on a ``MockTransport`` serving
-``downloads`` (URL -> bytes, or ``("redirect", location)``, or an exception).
+``downloads`` (URL -> bytes, ``("redirect", location)``, ``("encoded", content_encoding,
+raw_bytes)``, a status code, or an exception).
 """
 
 from __future__ import annotations
@@ -22,6 +23,17 @@ API = CANVAS + "/api/v1"
 
 def http_error(status: int, detail: str = "") -> dict[str, str]:
     return {"error": f"HTTP error: {status}, Details: {detail or {'message': 'nope'}}"}
+
+
+class _Body(httpx.AsyncByteStream):
+    """A response body that arrives in chunks, as from a real connection."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for start in range(0, len(self.data), 65536):
+            yield self.data[start:start + 65536]
 
 
 class FakeCanvas:
@@ -87,13 +99,16 @@ class FakeCanvas:
         answer = self.downloads.get(url)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, tuple) and answer[0] == "encoded":
+            _tag, encoding, raw = answer  # bytes exactly as sent, with this Content-Encoding
+            return httpx.Response(200, headers={"Content-Encoding": encoding}, stream=_Body(raw))
         if isinstance(answer, tuple) and answer[0] == "redirect":
             return httpx.Response(302, headers={"Location": answer[1]})
         if isinstance(answer, int):
             return httpx.Response(answer)
         if answer is None:
             return httpx.Response(404)
-        return httpx.Response(200, content=answer)
+        return httpx.Response(200, headers={"Content-Length": str(len(answer))}, stream=_Body(answer))
 
     @asynccontextmanager
     async def download_client(self) -> AsyncIterator[httpx.AsyncClient]:

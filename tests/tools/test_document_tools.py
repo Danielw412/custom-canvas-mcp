@@ -8,6 +8,7 @@ security limits, and what reaches the MCP client on the wire.
 from __future__ import annotations
 
 import base64
+import gzip
 import io
 from unittest.mock import AsyncMock
 
@@ -192,6 +193,54 @@ class TestDownloadBoundaries:
         record["url"] = "https://evil.example.com/files/7"
         result = await self._run(canvas, mcp)
         assert "outside the Canvas site" in result
+        assert canvas.download_log == []
+
+    async def test_compressed_download_is_decoded(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "notes.txt", course_id=5, content_type="text/plain")
+        canvas.downloads[record["url"]] = ("encoded", "gzip", gzip.compress(b"Compressed lab notes"))
+        result = await self._run(canvas, mcp)
+        assert "Compressed lab notes" in result
+
+    async def test_compressed_download_cannot_exceed_the_limit(self, canvas, mcp, monkeypatch):
+        monkeypatch.setenv("DOCUMENT_MAX_FILE_MB", "1")
+        reset_config()
+        bomb = gzip.compress(b"\0" * (30 * 1024 * 1024))  # ~30 KB on the wire
+        record = canvas.add_file(7, b"", "a.txt", course_id=5, size=len(bomb))
+        canvas.downloads[record["url"]] = ("encoded", "gzip", bomb)
+        peak = []
+        real = canvas_files._content_decoder
+
+        def watched(encoding):
+            decoder = real(encoding)
+
+            class Watch:
+                def decompress(self, data, max_length):
+                    out = decoder.decompress(data, max_length)
+                    peak.append(len(out))
+                    return out
+
+                def flush(self, length):
+                    return decoder.flush(length)
+            return Watch()
+
+        monkeypatch.setattr(canvas_files, "_content_decoder", watched)
+        result = await self._run(canvas, mcp)
+        assert result.startswith("Error:") and "1 MB limit" in result
+        assert max(peak) <= 1024 * 1024 + 1  # never inflated past the cap
+
+    async def test_unknown_content_encoding_refused(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5)
+        canvas.downloads[record["url"]] = ("encoded", "br", b"x")
+        result = await self._run(canvas, mcp)
+        assert result.startswith("Error:") and "compression" in result
+
+    async def test_a_per_use_limit_never_raises_the_server_limit(self, canvas, monkeypatch):
+        monkeypatch.setenv("DOCUMENT_MAX_FILE_MB", "1")
+        reset_config()
+        record = canvas.add_file(7, b"x" * (2 * 1024 * 1024), "big.txt", course_id=5)
+        file = canvas_files.file_from_record(record, "5")
+        with pytest.raises(canvas_files.FileAccessError, match="1 MB limit"):
+            await canvas_files.download_file(file, max_bytes=20 * 1024 * 1024)
         assert canvas.download_log == []
 
     async def test_transport_errors_do_not_leak_signed_url(self, canvas, mcp):

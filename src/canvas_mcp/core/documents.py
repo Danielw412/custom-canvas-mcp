@@ -329,6 +329,16 @@ class Extraction:
     notes: list[str] = field(default_factory=list)
     ocr_pages: list[int] = field(default_factory=list)
     ocr_backend: str | None = None
+    #: The server's extraction limit cut the text short.
+    truncated: bool = False
+
+    @property
+    def incomplete(self) -> bool:
+        """Part of the selected content is missing from ``segments``: the text
+        was cut at the extraction limit, or a page, slide, sheet or image has
+        no extracted text (no text layer without OCR, OCR failed or skipped,
+        rows cut). Each such segment carries a ``note``."""
+        return self.truncated or any(segment.note for segment in self.segments)
 
     @property
     def selected(self) -> list[int]:
@@ -449,7 +459,7 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
             selected, range_notes = parse_page_ranges(pages, total, "page")
             notes.extend(range_notes)
             for number in selected:
-                if produced > MAX_EXTRACTED_CHARS:
+                if produced >= MAX_EXTRACTED_CHARS:
                     notes.append(
                         f"Stopped after page {segments[-1].number}: the extracted text "
                         "reached the server limit. Request later pages separately."
@@ -471,6 +481,8 @@ def _extract_pdf(data: bytes, pages: str | None, ocr_mode: str, ocr_budget: int)
                     wants_ocr = ocr_mode == "force" or (
                         ocr_mode == "auto" and _letters(text) < SPARSE_TEXT_THRESHOLD
                     )
+                    if ocr_mode == "off" and not text.strip():
+                        segment.note = "no text layer (likely scanned); OCR was turned off for this call"
                     if wants_ocr:
                         if budget > 0:
                             budget -= 1
@@ -677,7 +689,7 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         return any(line.strip() for line in pages_text[-1])
 
     for block in _docx_blocks(document.element.body):
-        if produced > MAX_EXTRACTED_CHARS:
+        if produced >= MAX_EXTRACTED_CHARS:
             break
         if block.tag == f"{_W}tbl":
             lines = _docx_table_lines(block)
@@ -731,7 +743,7 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         "Word page numbers come from the page breaks saved in the file by the "
         "last program that laid it out; they can differ slightly from a printout."
     )
-    if produced > MAX_EXTRACTED_CHARS:
+    if produced >= MAX_EXTRACTED_CHARS:
         notes.append("The document was cut at the server's extraction limit.")
     return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes)
 
@@ -799,7 +811,7 @@ def _extract_pptx(data: bytes, pages: str | None) -> Extraction:
     segments = []
     produced = 0
     for number in selected:
-        if produced > MAX_EXTRACTED_CHARS:
+        if produced >= MAX_EXTRACTED_CHARS:
             notes.append(f"Stopped before slide {number}: the server's extraction limit was reached.")
             break
         slide = slides[number - 1]
@@ -981,6 +993,14 @@ def extract(
     if ocr_mode not in VALID_OCR_MODES:
         raise DocumentError(f"ocr must be one of auto, force, off (got {ocr_mode!r}).")
     budget = get_config().ocr_max_pages if ocr_budget is None else max(0, ocr_budget)
+    extraction = _extract_kind(data, kind, pages, ocr_mode, budget)
+    # Every format stops at MAX_EXTRACTED_CHARS; reaching it means text is missing.
+    if sum(len(segment.text) for segment in extraction.segments) >= MAX_EXTRACTED_CHARS:
+        extraction.truncated = True
+    return extraction
+
+
+def _extract_kind(data: bytes, kind: str, pages: str | None, ocr_mode: str, budget: int) -> Extraction:
     if kind == "pdf":
         return _extract_pdf(data, pages, ocr_mode, budget)
     if kind == "docx":

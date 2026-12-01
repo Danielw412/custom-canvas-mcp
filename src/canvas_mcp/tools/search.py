@@ -39,6 +39,7 @@ from ..core.canvas_files import (
     cache_get_scoped,
     cache_put_scoped,
     canvas_web_base,
+    document_size_limit,
     explain_canvas_error,
     file_from_record,
     file_html_url,
@@ -115,9 +116,13 @@ class Coverage:
     problems: dict[str, list[str]] = field(default_factory=dict)
     files_searched: int = 0
     files_skipped: dict[str, int] = field(default_factory=dict)
+    files_partial: dict[str, int] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.files_skipped[reason] = self.files_skipped.get(reason, 0) + 1
+
+    def partial(self, reason: str) -> None:
+        self.files_partial[reason] = self.files_partial.get(reason, 0) + 1
 
     def problem(self, reason: str, course: str) -> None:
         courses = self.problems.setdefault(reason, [])
@@ -178,10 +183,11 @@ def _is_throttled(error: str) -> bool:
     return "429" in error[:20] or ("403" in error[:20] and "rate limit" in lowered)
 
 
-async def _read_list(endpoint: str, params: dict[str, Any], deadline: _Deadline) -> list[Any] | str:
+async def _read_list(endpoint: str, params: dict[str, Any], deadline: _Deadline,
+                     *, cache: bool = True) -> list[Any] | str:
     """Paginated GET with retries on Canvas throttling. Returns a list or an error."""
     key = ("list", endpoint, tuple(sorted((k, str(v)) for k, v in params.items())))
-    cached = cache_get_scoped(key)
+    cached = cache_get_scoped(key) if cache else None
     if isinstance(cached, list):
         return cached
     if isinstance(cached, tuple) and cached[:1] == ("error",):
@@ -194,15 +200,15 @@ async def _read_list(endpoint: str, params: dict[str, Any], deadline: _Deadline)
             if _is_throttled(error) and attempt < 3 and deadline.left() > wait + 2:
                 await asyncio.sleep(wait)
                 continue
-            if _is_permanent(error):
+            if _is_permanent(error) and cache:
                 # A disabled tab or a 403 file list answers the same way on the
                 # next search; remember it as briefly as the listings themselves.
                 cache_put_scoped(key, ("error", error), len(error) + 64)
             return error
         if not isinstance(result, list):
             return "unexpected response from Canvas"
-        size = sum(len(str(record)) for record in result) + 64
-        cache_put_scoped(key, result, size)
+        if cache:
+            cache_put_scoped(key, result, sum(len(str(record)) for record in result) + 64)
         return result
     return "Canvas kept rate-limiting the request"
 
@@ -446,22 +452,30 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
     if "pages" in read and not pages_list_failed:
         done.add("pages")
     if "pages" in read and pages_list_failed:
+        reason = _short_reason(pages_list_failed[0])
         slugs = [slug for slug in module_pages if not path_segment_error("page", slug)][:MAX_MODULE_PAGES]
         if not slugs:
             done.add("pages")
             if "pages" in types:
                 note("Pages", pages_list_failed[0])
+            else:  # pages were read only to find the files they link to
+                coverage.problem(f"Pages list {reason}; files linked only from course pages may be missing", code)
         else:
-            results = await asyncio.gather(*(_read_page(course_id, slug, deadline) for slug in slugs))
-            pages_read = 0
-            for slug, result in zip(slugs, results, strict=True):
+            async def fallback_page(slug: str) -> bool:
+                result = await _read_page(course_id, slug, deadline)
                 if isinstance(result, dict) and result.get("url"):
+                    # Emitted on arrival: a stalled sibling cannot hold it back.
                     emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
-                    pages_read += 1
+                    return True
+                return False
+
+            pages_read = sum(await asyncio.gather(*(fallback_page(slug) for slug in slugs)))
             done.add("pages")
             if "pages" in types:
+                coverage.problem(f"Pages list {reason}; searched the pages linked from modules instead", code)
+            else:
                 coverage.problem(
-                    f"Pages list {_short_reason(pages_list_failed[0])}; searched the pages linked from modules instead",
+                    f"Pages list {reason}; files linked from pages were found only through pages linked from modules",
                     code,
                 )
             if pages_read < len(slugs):
@@ -618,6 +632,7 @@ async def _search_files(
         rank = 0 if file_id in name_hits else 1 if ref.get("item_key") in matched_keys else 2
         return (rank, -int(file_id))
 
+    max_file = min(SEARCH_MAX_FILE_BYTES, document_size_limit())
     ordered = sorted(refs.items(), key=priority)
     selected = ordered[:budget]
     if len(ordered) > budget:
@@ -648,13 +663,13 @@ async def _search_files(
             if file.extension and file.extension not in SEARCHABLE_EXTENSIONS and not file.content_type.startswith("text/"):
                 coverage.skip("not a searchable document type")
                 return
-            if file.size > SEARCH_MAX_FILE_BYTES:
-                coverage.skip(f"larger than {SEARCH_MAX_FILE_BYTES // 1048576} MB")
+            if file.size > max_file:
+                coverage.skip(f"larger than {max_file / 1048576:.0f} MB")
                 return
             if file.locked_for_user or not file.download_url:
                 coverage.skip("locked or not downloadable for you")
                 return
-            file, data, kind = await load_file(file.file_id, course_id, max_bytes=SEARCH_MAX_FILE_BYTES)
+            file, data, kind = await load_file(file.file_id, course_id, max_bytes=max_file)
             if kind == "image":
                 coverage.skip("image (needs OCR; use extract_file_text)")
                 return
@@ -668,10 +683,14 @@ async def _search_files(
             else:
                 coverage.skip("could not be read")
             return
-        coverage.files_searched += 1
-        if not any(segment.text.strip() for segment in extraction.segments):
+        # Slide titles and sheet names are searchable even without body text.
+        headed = extraction.unit in ("slide", "sheet")
+        if not headed and not any(segment.text.strip() for segment in extraction.segments):
             coverage.skip("no text layer (scanned; use extract_file_text with OCR)")
             return
+        coverage.files_searched += 1
+        if extraction.incomplete:
+            coverage.partial("pages without a text layer or past the extraction limit were not searched")
         best: tuple[float, Any] | None = None
         for segment in extraction.segments:
             # Slide titles and sheet names live in the heading.
@@ -746,6 +765,8 @@ def _render(query: str, hits: list[Hit], total_matches: int, courses: list[dict[
                  + ("" if include_concluded else " (active enrollments; pass include_concluded=true to add past courses)"))
     if "files" in types:
         lines.append(f"- Attachments searched by content (text layer, no OCR): {coverage.files_searched}")
+        for reason, count in sorted(coverage.files_partial.items()):
+            lines.append(f"- Attachments searched in part, {reason}: {count} (use extract_file_text)")
         for reason, count in sorted(coverage.files_skipped.items()):
             lines.append(f"- Attachments skipped, {reason}: {count}")
     for reason, problem_courses in coverage.problems.items():
@@ -833,7 +854,15 @@ def register_search_tools(mcp: FastMCP) -> None:
             params["state[]"] = ["available", "completed"]
         else:
             params["enrollment_state"] = "active"
-        courses = await _read_list("/courses", params, deadline)
+        # Never cached: this read is the access check. A revoked token fails
+        # here, and cached course content is reused only for courses Canvas
+        # still lists for the caller right now.
+        try:
+            courses = await asyncio.wait_for(
+                _read_list("/courses", params, deadline, cache=False), timeout=max(1.0, deadline.left())
+            )
+        except TimeoutError:
+            return "Error: Canvas did not list your courses within the search time limit; try again."
         if isinstance(courses, str):
             return "Error: " + explain_canvas_error(courses, "Could not list your courses")
         courses = [c for c in courses if isinstance(c, dict) and coerce_canvas_id(c.get("id", "")) is not None]

@@ -90,9 +90,14 @@ def classify_url(url: str, canvas_origin: str) -> CanvasLink | None:
 
 
 def extract_links(html: str | None, canvas_origin: str) -> list[CanvasLink]:
-    """All distinct links in ``html`` (anchors, images, embeds, API endpoints)."""
+    """Distinct links in ``html`` (anchors, images, embeds, API endpoints), at most ``MAX_LINKS``."""
+    return extract_links_checked(html, canvas_origin)[0]
+
+
+def extract_links_checked(html: str | None, canvas_origin: str) -> tuple[list[CanvasLink], bool]:
+    """Like ``extract_links``, plus whether distinct links beyond ``MAX_LINKS`` were left out."""
     if not html:
-        return []
+        return [], False
     found: dict[tuple[str, str | None, str | None, str], CanvasLink] = {}
     tags = list(iter_html_tags(html))
     for index, tag in enumerate(tags):
@@ -118,14 +123,14 @@ def extract_links(html: str | None, canvas_origin: str) -> list[CanvasLink]:
                         text = unescape_html(tag.attributes[name].value)[:200]
                         break
             key = (link.kind, link.course_id, link.object_id, link.url if link.object_id is None else "")
+            if key not in found and len(found) >= MAX_LINKS:
+                return list(found.values()), True
             if key in found:
                 if text and not found[key].text:
                     found[key] = CanvasLink(link.kind, link.url, text, link.course_id, link.object_id)
                 continue
             found[key] = CanvasLink(link.kind, link.url, text, link.course_id, link.object_id)
-            if len(found) >= MAX_LINKS:
-                return list(found.values())
-    return list(found.values())
+    return list(found.values()), False
 
 
 def linked_file_ids(html: str | None, canvas_origin: str) -> list[str]:

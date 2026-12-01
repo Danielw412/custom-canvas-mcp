@@ -36,7 +36,7 @@ from ..core.canvas_files import (
     explain_canvas_error,
     file_html_url,
 )
-from ..core.canvas_links import CanvasLink, extract_links
+from ..core.canvas_links import MAX_LINKS, CanvasLink, extract_links_checked
 from ..core.client import make_canvas_request
 from ..core.config import get_config
 from ..core.dates import format_date
@@ -63,9 +63,6 @@ MAX_ATTACHMENTS = 10
 MAX_LINKED_PAGES = 5
 MAX_LINKED_LOOKUPS = 10
 MAX_EXTERNAL_LINKS = 50
-#: Document-level notes that mean the extraction stopped early. (Pages or
-#: sheets with missing text carry their own segment note.)
-STOPPED_NOTE_PREFIXES = ("Stopped", "The document was cut")
 LINKED_PAGE_CHARS = 4000
 ATTACHMENT_OCR_PAGES = 5
 SUBMISSION_TYPE_LABELS = {
@@ -355,9 +352,7 @@ async def _attachment_section(
                 f"Attachment {label} (file_id={file.file_id}): only characters 0-{cut.end} of {cut.total} "
                 f"shown; read the rest with extract_file_text(file_id={file.file_id}, offset={cut.end})"
             )
-        if any(segment.note for segment in extraction.segments) or any(
-            note.startswith(STOPPED_NOTE_PREFIXES) for note in extraction.notes
-        ):
+        if extraction.incomplete:
             context.skipped.append(
                 f"Attachment {label} (file_id={file.file_id}): part of the file was not extracted "
                 "(see its notes above)"
@@ -523,10 +518,12 @@ def register_assignment_context_tools(mcp: FastMCP) -> None:
 
         origin = canvas_web_base()
         description_html = assignment.get("description") or ""
-        links = extract_links(description_html, origin)
+        links, links_cut = extract_links_checked(description_html, origin)
         topic = assignment.get("discussion_topic") if isinstance(assignment.get("discussion_topic"), dict) else None
         if topic:
-            links += [link for link in extract_links(topic.get("message"), origin) if link not in links]
+            topic_links, topic_cut = extract_links_checked(topic.get("message"), origin)
+            links += [link for link in topic_links if link not in links]
+            links_cut = links_cut or topic_cut
             for attachment in topic.get("attachments") or []:
                 if isinstance(attachment, dict) and attachment.get("id") is not None:
                     attachment_id = coerce_canvas_id(attachment["id"])
@@ -538,6 +535,11 @@ def register_assignment_context_tools(mcp: FastMCP) -> None:
                         text=str(attachment.get("display_name") or ""),
                         course_id=course_id, object_id=attachment_id,
                     ))
+        if links_cut:
+            context.skipped.append(
+                f"Links after the first {MAX_LINKS} in the instructions: not examined "
+                "(open the assignment in Canvas for the rest)"
+            )
 
         name = assignment.get("name") or f"Assignment {assignment_id}"
         out = [
@@ -612,5 +614,10 @@ def register_assignment_context_tools(mcp: FastMCP) -> None:
         out += ["", "## Could not retrieve"]
         out += [f"- {failure}" for failure in context.failures] or ["- Nothing failed."]
         out += ["", "## Not included"]
-        out += [f"- {item}" for item in context.skipped] or ["- Nothing: every referenced resource was read in full."]
+        if context.skipped:
+            out += [f"- {item}" for item in context.skipped]
+        elif context.failures:
+            out.append("- Nothing else: every reference not listed under Could not retrieve was read in full.")
+        else:
+            out.append("- Nothing: every referenced resource was read in full.")
         return "\n".join(out)

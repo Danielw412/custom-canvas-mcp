@@ -240,11 +240,49 @@ class TestLimits:
         assert "assignment_id=11" in text
         assert "Not finished within the search time limit (" in text and "): BIO 200" in text
 
-    async def test_listings_are_cached_per_credential(self, canvas, search):
+    async def test_course_list_is_rechecked_and_content_reused(self, canvas, search):
         await search(query="titration", search_file_contents=False)
         first = len(canvas.calls)
         await search(query="goggles", search_file_contents=False)
-        assert len(canvas.calls) == first
+        # Only the access check (the course list) is repeated.
+        assert [endpoint for _m, endpoint, _p in canvas.calls[first:]] == ["/courses"]
+
+
+class TestCacheNeverOutlivesAccess:
+    async def test_revoked_token_gets_nothing_from_the_cache(self, canvas, search):
+        assert "assignment_id=11" in await search(query="titration", search_file_contents=False)
+        canvas.routes["/courses"] = http_error(401, "{'errors': [{'message': 'Invalid access token.'}]}")
+        text = await search(query="titration", search_file_contents=False)
+        assert text.startswith("Error:") and "assignment_id=11" not in text and "titration" not in text.lower()
+
+    async def test_a_course_no_longer_listed_is_not_served_from_the_cache(self, canvas, search):
+        assert "assignment_id=11" in await search(query="titration", search_file_contents=False)
+        canvas.routes["/courses"] = lambda params: [BIO]  # enrollment in CHEM ended
+        text = await search(query="titration", search_file_contents=False)
+        assert "assignment_id=11" not in text and "CHEM 101" not in text
+
+    async def test_listings_expire_with_cache_ttl(self, canvas, search, monkeypatch):
+        monkeypatch.setenv("CACHE_TTL", "0")
+        reset_config()
+        await search(query="titration", search_file_contents=False)
+        first = len(canvas.calls)
+        await search(query="titration", search_file_contents=False)
+        assert len(canvas.calls) == 2 * first
+
+    async def test_course_discovery_is_inside_the_deadline(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        async def stalled_courses(endpoint, params, deadline, **kwargs):
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", stalled_courses)
+        started = asyncio.get_running_loop().time()
+        text = await search(query="titration")
+        assert text.startswith("Error:") and "time limit" in text
+        assert asyncio.get_running_loop().time() - started < 5
 
 
 def test_query_terms_and_scoring():
@@ -287,10 +325,10 @@ class TestReviewRegressions:
 
         real = search_module._read_list
 
-        async def stalled_assignments(endpoint, params, deadline):
+        async def stalled_assignments(endpoint, params, deadline, **kwargs):
             if endpoint == "/courses/2/assignments":
                 await asyncio.sleep(30)
-            return await real(endpoint, params, deadline)
+            return await real(endpoint, params, deadline, **kwargs)
 
         monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
         monkeypatch.setattr(search_module, "_read_list", stalled_assignments)
@@ -306,10 +344,10 @@ class TestReviewRegressions:
         canvas.routes["/courses/1/modules"] = [{"id": 70, "name": "Week 1"}]  # items left out
         real = search_module._read_list
 
-        async def stalled_items(endpoint, params, deadline):
+        async def stalled_items(endpoint, params, deadline, **kwargs):
             if endpoint == "/courses/1/modules/70/items":
                 await asyncio.sleep(30)
-            return await real(endpoint, params, deadline)
+            return await real(endpoint, params, deadline, **kwargs)
 
         monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
         monkeypatch.setattr(search_module, "_read_list", stalled_items)
@@ -329,6 +367,67 @@ class TestReviewRegressions:
         assert "assignment_id=11" in text
         assert "Internal error while reading the course (RuntimeError): BIO 200" in text
         assert "boom" not in text and "time limit" not in text
+
+    async def test_fallback_pages_count_as_they_arrive(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        canvas.routes["/courses/1/modules"][0]["items"].append(
+            {"id": 703, "type": "Page", "title": "Slow page", "page_url": "slow-page"},
+        )
+        real = search_module._read_page
+
+        async def one_stalls(course_id, slug, deadline):
+            if slug == "slow-page":
+                await asyncio.sleep(30)
+            return await real(course_id, slug, deadline)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_page", one_stalls)
+        text = await search(query="goggles", search_file_contents=False)
+        assert "page_url=safety-rules" in text
+        assert "Not finished within the search time limit (pages): CHEM 101" in text
+
+    async def test_files_only_search_reports_page_discovery_gaps(self, canvas, search):
+        canvas.routes["/courses/1/modules"] = []  # Pages tab disabled and no module pages
+        text = await search(query="endpoint", content_types=["files"], search_file_contents=False)
+        assert "files linked only from course pages may be missing: CHEM 101" in text
+
+    async def test_files_only_search_says_pages_came_from_modules(self, canvas, search):
+        text = await search(query="endpoint", content_types=["files"], search_file_contents=False)
+        assert "files linked from pages were found only through pages linked from modules: CHEM 101" in text
+
+    async def test_partly_scanned_attachment_is_reported(self, canvas, search):
+        canvas.add_file(601, fx.mixed_pdf(["Cover page with the word endpoint on it"], ["scanned part"]),
+                        "mixed.pdf", course_id=2, content_type="application/pdf")
+        canvas.routes["/courses/2/assignments"] = [
+            {"id": 22, "name": "Packet", "description": '<a href="/courses/2/files/601">packet</a>'},
+        ]
+        text = await search(query="endpoint", course_identifiers=["2"])
+        assert "file_id=601, page=1" in text
+        assert "Attachments searched in part, pages without a text layer" in text
+
+    async def test_titles_only_deck_is_searched(self, canvas, search):
+        canvas.add_file(602, fx.titles_only_pptx(["Intro", "Krebs Cycle Diagram"]), "deck.pptx", course_id=2)
+        canvas.routes["/courses/2/assignments"] = [
+            {"id": 22, "name": "Slides", "description": '<a href="/courses/2/files/602">deck</a>'},
+        ]
+        text = await search(query="krebs", course_identifiers=["2"])
+        assert "file_id=602, slide=2" in text
+        assert "no text layer" not in text
+
+    async def test_search_never_downloads_past_the_server_limit(self, canvas, search, monkeypatch):
+        monkeypatch.setenv("DOCUMENT_MAX_FILE_MB", "1")
+        reset_config()
+        canvas.add_file(603, b"%PDF" + b"0" * (2 * 1024 * 1024), "big.pdf", course_id=2,
+                        content_type="application/pdf")
+        canvas.routes["/courses/2/assignments"] = [
+            {"id": 22, "name": "Big", "description": '<a href="/courses/2/files/603">big</a>'},
+        ]
+        text = await search(query="endpoint", course_identifiers=["2"])
+        assert "Attachments skipped, larger than 1 MB: 1" in text
+        assert canvas.download_log == []
 
     async def test_slide_titles_count(self, canvas, search):
         canvas.add_file(601, fx.pptx_bytes(), "bio.pptx", course_id=2)

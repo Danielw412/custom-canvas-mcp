@@ -27,6 +27,7 @@ import hmac
 import ipaddress
 import secrets
 import time
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -93,9 +94,10 @@ class _BoundedCache:
         self._items.move_to_end(key)
         return value
 
-    def put(self, key: tuple[Any, ...], value: Any, size: int) -> None:
+    def put(self, key: tuple[Any, ...], value: Any, size: int, ttl: float | None = None) -> None:
         limit = self._limit()
-        ttl = get_config().document_cache_ttl
+        # DOCUMENT_CACHE_TTL caps every entry (0 turns the cache off).
+        ttl = get_config().document_cache_ttl if ttl is None else min(ttl, get_config().document_cache_ttl)
         if limit <= 0 or ttl <= 0 or size > limit // 2:
             return
         old = self._items.pop(key, None)
@@ -158,9 +160,15 @@ def cache_get_scoped(key: tuple[Any, ...]) -> Any | None:
 
 
 def cache_put_scoped(key: tuple[Any, ...], value: Any, size: int) -> None:
+    """Cache course content for search, for ``CACHE_TTL`` (300 s by default).
+
+    Course content has no cheap per-item authorization check, so it is kept
+    only briefly; search re-reads the caller's course list on every call and
+    reuses cached content only for courses that list still contains.
+    """
     scope = credential_scope()
     if scope is not None:
-        _cache.put(("scoped", scope, *key), value, size)
+        _cache.put(("scoped", scope, *key), value, size, ttl=get_config().cache_ttl)
 
 
 # ---------------------------------------------------------------------------
@@ -284,10 +292,26 @@ async def _guard_hop(request: httpx.Request) -> None:
         raise FileAccessError("The file download was redirected to a private address; refused.")
 
 
+def document_size_limit() -> int:
+    """The server's largest file for document processing (DOCUMENT_MAX_FILE_MB), in bytes."""
+    return int(get_config().document_max_file_mb * 1024 * 1024)
+
+
+def _content_decoder(encoding: str) -> Any | None:
+    """A bounded decoder for a Content-Encoding, None for identity."""
+    encoding = encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return None
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        return zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib framing
+    raise FileAccessError("The download used a compression this server does not accept; refused.")
+
+
 async def download_file(file: CanvasFile, max_bytes: int | None = None) -> bytes:
     """Download a file's bytes (cached per credential). Raises FileAccessError."""
     config = get_config()
-    limit = max_bytes if max_bytes is not None else int(config.document_max_file_mb * 1024 * 1024)
+    # A caller's own limit can only lower the server's, never raise it.
+    limit = document_size_limit() if max_bytes is None else min(max_bytes, document_size_limit())
     if file.size and file.size > limit:
         raise FileAccessError(
             f"The file is {file.size / 1048576:.1f} MB, above this server's "
@@ -320,8 +344,9 @@ async def download_file(file: CanvasFile, max_bytes: int | None = None) -> bytes
         async with canvas_file_download_client() as client:
             client.event_hooks["request"].append(_guard_hop)
             client.max_redirects = MAX_REDIRECTS
-            # identity: no transfer compression, so the byte cap below
-            # measures what is actually held in memory.
+            # identity: no transfer compression is asked for. A server that
+            # compresses anyway is decoded here, never by HTTPX, so the byte
+            # cap bounds the decompressed size too (no decompression bomb).
             async with client.stream(
                 "GET", download_url, follow_redirects=True, headers={"Accept-Encoding": "identity"}
             ) as response:
@@ -329,13 +354,24 @@ async def download_file(file: CanvasFile, max_bytes: int | None = None) -> bytes
                     raise FileAccessError(
                         f"Downloading the file failed (HTTP {response.status_code})."
                     )
-                async for chunk in response.aiter_bytes(chunk_size=65536):
+                decoder = _content_decoder(response.headers.get("content-encoding", ""))
+
+                def take(chunk: bytes) -> None:
                     if len(buffer) + len(chunk) > limit:
                         raise FileAccessError(
                             f"The file is larger than this server's {limit / 1048576:.0f} MB "
                             "limit for document processing."
                         )
                     buffer.extend(chunk)
+
+                try:
+                    async for raw in response.aiter_raw(chunk_size=65536):
+                        # At most one byte past the cap is ever inflated.
+                        take(raw if decoder is None else decoder.decompress(raw, limit - len(buffer) + 1))
+                    if decoder is not None:
+                        take(decoder.flush(limit - len(buffer) + 1))
+                except zlib.error as exc:
+                    raise FileAccessError("The download's compressed data was corrupt.") from exc
 
     try:
         await asyncio.wait_for(fetch(), timeout=max(30, config.api_timeout * 4))

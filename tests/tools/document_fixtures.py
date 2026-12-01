@@ -93,6 +93,29 @@ def scanned_pdf(lines: list[str]) -> bytes:
     return buffer.getvalue()
 
 
+def mixed_pdf(text_lines: list[str], scanned_lines: list[str]) -> bytes:
+    """Page 1 has a text layer; page 2 is an image-only scan."""
+    import pypdfium2 as pdfium
+
+    merged = pdfium.PdfDocument(text_pdf([text_lines]))
+    merged.import_pages(pdfium.PdfDocument(scanned_pdf(scanned_lines)))
+    buffer = io.BytesIO()
+    merged.save(buffer)
+    return buffer.getvalue()
+
+
+def titles_only_pptx(titles: list[str]) -> bytes:
+    """Slides with a title and no body text (e.g. picture slides)."""
+    from pptx import Presentation
+
+    presentation = Presentation()
+    for title in titles:
+        presentation.slides.add_slide(presentation.slide_layouts[5]).shapes.title.text = title
+    buffer = io.BytesIO()
+    presentation.save(buffer)
+    return buffer.getvalue()
+
+
 def docx_bytes(*, with_page_break: bool = True) -> bytes:
     import docx
 

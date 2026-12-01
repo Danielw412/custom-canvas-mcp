@@ -184,6 +184,22 @@ class TestPdf:
     def test_ocr_off(self, fake_ocr):
         result = d.extract(fx.scanned_pdf(["Scanned"]), "pdf", ocr_mode="off")
         assert fake_ocr == [] and result.ocr_pages == []
+        # The empty page is flagged, so callers never present it as complete.
+        assert "OCR was turned off" in result.segments[0].note
+        assert result.incomplete
+
+    def test_complete_text_pdf_is_not_incomplete(self, no_ocr):
+        result = d.extract(fx.text_pdf([["A page with plenty of real text on it"]]), "pdf", ocr_mode="off")
+        assert not result.incomplete and not result.truncated
+
+    def test_extraction_limit_truncates_and_stops(self, no_ocr, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 30)
+        pdf = fx.text_pdf([[f"Page {n} has a long line of real text"] for n in range(1, 5)])
+        result = d.extract(pdf, "pdf", ocr_mode="off")
+        assert result.truncated and result.incomplete
+        # Pages after the limit are not returned as empty (scanned-looking) pages.
+        assert [s.number for s in result.segments] == [1]
+        assert any(note.startswith("Stopped after page 1") for note in result.notes)
 
     def test_ocr_budget_is_enforced_and_reported(self, fake_ocr):
         scanned = fx.scanned_pdf(["one"])

@@ -4,8 +4,9 @@ Usage (from the repository root):
   .venv/bin/python deploy/self-hosted/check.py [--url URL] [--key-file FILE] [--canvas]
 
 Without --url it checks http://127.0.0.1:<port>/mcp. --canvas also makes one
-read-only Canvas call (get_my_profile) to prove the server can reach Canvas;
-only its length is printed, never its content. Exit code 0 means healthy.
+read-only Canvas call (get_my_profile) and passes only if Canvas returned your
+profile, proving the stored token works; the profile itself is never printed.
+Exit code 0 means healthy.
 """
 
 from __future__ import annotations
@@ -13,9 +14,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 import sys
 import time
 from pathlib import Path
+
+
+def profile_failure(text: str, is_error: bool) -> str | None:
+    """Why a get_my_profile result is not a working Canvas connection, or None.
+
+    The tool reports Canvas errors (a revoked token, a 401) as ordinary text,
+    "Error fetching your profile: ...", so success requires an actual profile.
+    """
+    if not is_error and re.search(r"^User ID: \d+\s*$", text, re.M):
+        return None
+    return text[:200] if text.startswith("Error") else f"no profile in the reply ({len(text)} chars)"
 
 
 async def check(url: str, key: str, canvas: bool) -> int:
@@ -43,10 +56,11 @@ async def check(url: str, key: str, canvas: bool) -> int:
         if canvas:
             result = await client.call_tool("get_my_profile", {}, raise_on_error=False)
             text = "".join(getattr(block, "text", "") for block in result.content)
-            if result.is_error:
-                print(f"FAIL get_my_profile returned an error ({len(text)} chars)")
+            failure = profile_failure(text, result.is_error)
+            if failure:
+                print(f"FAIL Canvas check: {failure}")
                 return 1
-            print(f"ok   Canvas reachable: get_my_profile returned {len(text)} chars")
+            print("ok   Canvas reachable: your profile was returned")
     return 0
 
 

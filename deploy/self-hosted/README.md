@@ -64,7 +64,13 @@ the health check. Rerunning it never overwrites settings, keys or the token.
 
 1. Create a tunnel at <https://platform.openai.com/settings/organization/tunnels>
    and a runtime API key with *Tunnels: Read + Use*.
-2. Put the key in an env file: `printf 'CONTROL_PLANE_API_KEY=%s\n' 'sk-...' > ~/.config/canvas-mcp/tunnel.env && chmod 600 ~/.config/canvas-mcp/tunnel.env`
+2. Put the key in a private env file (created 0600; the key is typed at a hidden
+   prompt, so it never reaches shell history or the process list):
+   ```bash
+   (umask 077; read -rsp 'Runtime API key: ' k; echo
+    printf 'CONTROL_PLANE_API_KEY=%s\n' "$k" > ~/.config/canvas-mcp/tunnel.env)
+   ```
+   The installer refuses an env file that other users can read.
 3. `deploy/self-hosted/install.sh --tunnel-id tunnel_... --tunnel-env ~/.config/canvas-mcp/tunnel.env`
 4. In ChatGPT (developer mode) add a custom connector, choose **Tunnel**, pick the
    tunnel, and set authentication to **No authentication** (the tunnel is the
@@ -75,11 +81,15 @@ the health check. Rerunning it never overwrites settings, keys or the token.
 Copy the key from `~/.config/canvas-mcp/keys/clients` (on the server) into the
 client's own secret storage.
 
-**Claude Code**
-```bash
-claude mcp add --transport http --scope user canvas \
-  https://<machine>.<tailnet>.ts.net:8800/mcp --header "Authorization: Bearer <key>"
+**Claude Code** (`.mcp.json`; Claude Code expands `${VAR}` in `url` and
+`headers`, so the key stays in an environment variable such as `CANVAS_MCP_KEY`)
+```json
+{"mcpServers": {"canvas": {"type": "http",
+  "url": "https://<machine>.<tailnet>.ts.net:8800/mcp",
+  "headers": {"Authorization": "Bearer ${CANVAS_MCP_KEY}"}}}}
 ```
+(`claude mcp add --header "Authorization: Bearer <key>"` also works, but puts
+the key on a command line and in shell history.)
 
 **Codex** (`~/.codex/config.toml`; keep the key in an environment variable)
 ```toml
@@ -109,7 +119,12 @@ Other streamable-HTTP clients take the same URL and header.
 | Rotate a client key | `install.sh --revoke-key clients` (a new one is created) · `--add-key laptop` for another client |
 | Update | `install.sh --update` (git pull --ff-only, uv sync, restart, health check) |
 | Enable submissions | in server.env: `STUDENT_WRITE_TOOLS=submit_assignment` and `ALLOWED_WRITE_TOOLS=submit_assignment`, then restart |
+| Change the port | `CANVAS_MCP_PORT=8801 install.sh` (remembered in `~/.config/canvas-mcp/port`; the old tailnet route is removed) |
 | Unpublish from tailnet | `tailscale serve --https=8800 off` |
+
+`install.sh` exits non-zero when the service does not start, Canvas does not
+return your profile (for example, a revoked token), the tailnet URL fails, or
+the tunnel is not ready.
 
 The service has `Restart=always`, `MemoryMax=2G` (covering the document worker
 processes), and is enabled for `default.target`, so with lingering it starts at

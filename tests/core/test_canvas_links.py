@@ -1,6 +1,11 @@
 """Link classification: Canvas objects become typed references; other hosts stay external."""
 
-from canvas_mcp.core.canvas_links import classify_url, extract_links, linked_file_ids
+from canvas_mcp.core.canvas_links import (
+    classify_url,
+    extract_links,
+    extract_links_checked,
+    linked_file_ids,
+)
 
 ORIGIN = "https://canvas.example.test"
 
@@ -58,6 +63,16 @@ def test_entities_in_attributes_are_decoded():
 def test_link_count_is_bounded():
     html = "".join(f'<a href="https://example.org/{n}">x</a>' for n in range(500))
     assert len(extract_links(html, ORIGIN)) == 200
+
+
+def test_bounded_extraction_says_when_links_were_left_out():
+    over = "".join(f'<a href="https://example.org/{n}">x</a>' for n in range(201))
+    links, cut = extract_links_checked(over, ORIGIN)
+    assert len(links) == 200 and cut
+    # Exactly at the limit, or repeats of links already kept, are not a cut.
+    exact = "".join(f'<a href="https://example.org/{n}">x</a>' for n in range(200))
+    assert extract_links_checked(exact, ORIGIN) == (extract_links(exact, ORIGIN), False)
+    assert extract_links_checked(exact + '<a href="https://example.org/5">again</a>', ORIGIN)[1] is False
 
 
 def test_canvas_links_lose_their_query_and_malformed_links_are_skipped():

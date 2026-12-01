@@ -295,6 +295,22 @@ class TestNoSecretsAndHonestGaps:
         text = await context_tool(course_identifier="1", assignment_id="11")
         assert "Module placement" in section(text, "Could not retrieve")
 
+    async def test_a_failure_never_comes_with_read_in_full(self, canvas, context_tool):
+        canvas.routes["/courses/1/assignments/11"] = {
+            **ASSIGNMENT, "description": '<a href="/courses/1/files/777">answer key</a>',
+        }
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "file_id=777" in section(text, "Could not retrieve")
+        omitted = section(text, "Not included")
+        assert "every referenced resource was read in full" not in omitted
+        assert "not listed under Could not retrieve" in omitted
+
+    async def test_links_beyond_the_parser_limit_are_reported(self, canvas, context_tool):
+        links = "".join(f'<a href="/courses/1/assignments/{n}">a</a>' for n in range(1000, 1201))
+        canvas.routes["/courses/1/assignments/11"] = {**ASSIGNMENT, "description": links}
+        text = await context_tool(course_identifier="1", assignment_id="11")
+        assert "Links after the first 200 in the instructions: not examined" in section(text, "Not included")
+
     async def test_rubric_attached_but_not_returned(self, canvas, context_tool):
         canvas.routes["/courses/1/assignments/11"] = {**ASSIGNMENT, "rubric": None}
         text = await context_tool(course_identifier="1", assignment_id="11")
