@@ -1,0 +1,37 @@
+# systemd *user* unit: OpenAI Secure MCP Tunnel that connects ChatGPT (and
+# Codex through ChatGPT connectors) to the local canvas-mcp server.
+# deploy/self-hosted/install.sh installs it as
+# ~/.config/systemd/user/canvas-mcp-tunnel.service when a tunnel is configured.
+#
+# tunnel-client only makes outbound connections to api.openai.com; nothing is
+# published on this machine. The profile (~/.config/tunnel-client/canvas-mcp.yaml)
+# injects the tunnel's own MCP access key into every request it forwards.
+[Unit]
+Description=OpenAI Secure MCP Tunnel for canvas-mcp (ChatGPT, profile canvas-mcp)
+Documentation=file://@REPO@/deploy/self-hosted/README.md
+Wants=canvas-mcp.service
+After=canvas-mcp.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# CONTROL_PLANE_API_KEY=... (chmod 600); the profile reads env:CONTROL_PLANE_API_KEY.
+EnvironmentFile=@TUNNEL_ENV@
+ExecStart=@TUNNEL_CLIENT@ run --profile canvas-mcp
+Restart=always
+RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=120
+TimeoutStopSec=15
+
+Environment=GOGC=50
+MemoryMax=256M
+TasksMax=64
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=default.target

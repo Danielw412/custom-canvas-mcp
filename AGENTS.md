@@ -32,8 +32,8 @@ Reduce tool overhead by setting a role-based profile. Only tools relevant to the
 
 ```
 # In .env:
-CANVAS_ROLE=student    # 51 tools by default (student + shared), 62 with every student write tool enabled
-CANVAS_ROLE=educator   # 96 tools by default, 98 with every gated tool enabled
+CANVAS_ROLE=student    # 55 tools by default (student + shared), 66 with every student write tool enabled
+CANVAS_ROLE=educator   # 100 tools by default, 102 with every gated tool enabled
 CANVAS_ROLE=all        # Default profile; 115 tools by default, 128 with all feature-gated tools enabled
 ```
 
@@ -212,6 +212,10 @@ Content access tools available to all authenticated users.
 | `list_discussion_entries` | Posts in a discussion. Previews by default and says so; `include_full_content=True` returns every post (and every reply with `include_replies=True`) complete |
 | `post_discussion_entry` | Add a discussion post |
 | `reply_to_discussion_entry` | Reply to a post |
+| `get_assignment_context` | One call for everything about an assignment: instructions, all dates, submission requirements, your submission state, rubric, quiz/discussion settings, module placement, text of attached files, linked Canvas pages/assignments, external links (listed only), sources, and a "Could not retrieve" list |
+| `search_all_courses` | One query across all your courses: assignments, pages (also those reachable only via modules), modules, announcements, syllabi and attachment contents. Ranked results with excerpts, links and IDs; a Coverage section lists what could not be searched |
+| `extract_file_text` | Text of a Canvas file by ID (PDF, DOCX, PPTX, XLSX, TXT/CSV, HTML, images) with page/slide/sheet markers, OCR for scans, `pages` ranges and `offset`/`max_chars` windows |
+| `render_pdf_pages` | PDF pages (or an image file) as native MCP image content, for looking at worksheets, diagrams, equations and scans; `pages`, `dpi` |
 
 ### Learning Designer Tools
 Course design, quality assurance, and WCAG-oriented accessibility review.
@@ -255,6 +259,10 @@ Advanced tools for bulk operations and custom logic.
 | Grade 10+ submissions | `bulk_grade_submissions` | Concurrent processing |
 | Grade 30+ with custom logic | `execute_typescript` | Keeps per-item processing out of the model's context |
 | Complex data processing | `execute_typescript` | Per-item processing stays in the local execution environment |
+| "What do I need for this assignment?" | `get_assignment_context` | One call; attachments already extracted |
+| "Where did the teacher mention X?" | `search_all_courses` | Searches every course and attachment text at once |
+| Read a PDF/Word/PowerPoint/Excel file | `extract_file_text` | Text with page markers; not base64 like `read_course_file` |
+| See a worksheet, diagram or scan | `render_pdf_pages` | Native images for multimodal models |
 
 ### Token Efficiency Decision Tree
 
@@ -269,6 +277,21 @@ Is it a simple query?
 ```
 
 ## Common Workflows
+
+### Student: Understand an Assignment
+
+```
+1. search_all_courses(query="lab report")             # find it across every course
+2. get_assignment_context(course_identifier, assignment_id)
+                                                     # instructions, dates, requirements,
+                                                     # rubric, attachment text, links
+3. extract_file_text(file_id, pages="4-6")           # read more of a long attachment
+4. render_pdf_pages(file_id, pages="2", dpi=150)     # look at a diagram or worksheet
+```
+
+Read the "Could not retrieve" section of step 2 and the "Coverage" section of
+step 1 before concluding something does not exist: they list locked files,
+hidden tabs and anything skipped for time or size.
 
 ### Student: Weekly Planning
 ```

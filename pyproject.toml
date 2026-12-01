@@ -37,6 +37,12 @@ dependencies = [
     # Windows ships no IANA time zone database, so zoneinfo cannot resolve
     # TIMEZONE (e.g. America/Los_Angeles) without it and dates fall back to UTC.
     "tzdata>=2025.2; sys_platform == 'win32'",
+    "pypdfium2>=4.30,<6",
+    "pillow>=11.0,<13",
+    "python-docx>=1.1,<2",
+    "python-pptx>=1.0,<2",
+    "openpyxl>=3.1,<4",
+    "defusedxml>=0.7,<1",
 ]
 
 
@@ -54,6 +60,10 @@ hosted = [
     "azure-data-tables>=12.5.0",
     "azure-communication-email>=1.0.0",
     "azure-identity>=1.17.0",
+]
+ocr = [
+    "onnxruntime>=1.20,<2",
+    "rapidocr>=3.4,<4",
 ]
 
 [tool.hatch.version]
@@ -116,6 +126,19 @@ strict_equality = true
 [[tool.mypy.overrides]]
 module = "tests.*"
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+# Document libraries without type information. (rapidocr and numpy, from the
+# optional "ocr" extra, are loaded with importlib in core/ocr.py.)
+module = ["pypdfium2", "openpyxl", "docx", "docx.*", "pptx", "pptx.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Pillow's annotations import numpy when it is installed (the "ocr" extra
+# brings it), and numpy's stubs need Python 3.12 syntax while this project
+# type-checks for 3.11. The document code treats PIL objects as Any anyway.
+module = ["PIL", "PIL.*"]
+follow_imports = "skip"
 
 [[tool.mypy.overrides]]
 # Azure SDK packages are optional hosted-deployment deps, not installed in the

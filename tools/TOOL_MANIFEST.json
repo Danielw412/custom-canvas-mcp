@@ -4615,6 +4615,242 @@
         "Yes, send the reply"
       ],
       "notes": "Disabled unless the operator lists it in STUDENT_WRITE_TOOLS; the conversation's course policy applies. Previewing never marks the conversation read. Refused for conversations with more than 5 other people."
+    },
+    {
+      "name": "extract_file_text",
+      "category": "shared",
+      "description": "Extract readable text from a Canvas file by ID (PDF, DOCX, PPTX, XLSX, TXT/CSV, HTML, images) with page/slide/sheet markers and OCR for scanned pages",
+      "parameters": [
+        {
+          "name": "file_id",
+          "type": "string | integer",
+          "required": true,
+          "description": "Canvas file ID."
+        },
+        {
+          "name": "course_identifier",
+          "type": "string | integer",
+          "required": false,
+          "default": null,
+          "description": "Optional course code or ID. Gives the course context the file belongs to; omit to read by file ID alone."
+        },
+        {
+          "name": "pages",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "description": "Pages, slides or sheets to read, 1-based: \"3\", \"1-5\", \"2,4,7-9\", \"10-\" (to the end). Default: all."
+        },
+        {
+          "name": "max_chars",
+          "type": "integer",
+          "required": false,
+          "default": 20000,
+          "description": "Characters to return (default 20000, max 200000)."
+        },
+        {
+          "name": "offset",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "description": "Character offset into the selected text, to continue a truncated read (default 0)."
+        },
+        {
+          "name": "ocr",
+          "type": "string",
+          "required": false,
+          "default": "auto",
+          "description": "\"auto\" (OCR pages with no text layer, default), \"force\" (OCR every selected page) or \"off\"."
+        }
+      ],
+      "returns": "File name, type, size, course, link, pages returned, extraction method (text layer or OCR pages), character window, continuation arguments, and the fenced text",
+      "examples": [
+        "Read pages 3-5 of the lab manual (file 2068416)",
+        "What does the syllabus PDF say about late work?"
+      ],
+      "notes": "Read-only. Parsing runs in isolated worker processes with time and memory limits. OCR needs tesseract or the canvas-mcp[ocr] extra. Never cut silently: truncation states the next pages/offset. Declares anthropic/maxResultSizeChars=500000."
+    },
+    {
+      "name": "render_pdf_pages",
+      "category": "shared",
+      "description": "Render pages of a Canvas PDF (or an image file) as native MCP image content for multimodal inspection",
+      "parameters": [
+        {
+          "name": "file_id",
+          "type": "string | integer",
+          "required": true,
+          "description": "Canvas file ID of a PDF or image."
+        },
+        {
+          "name": "course_identifier",
+          "type": "string | integer",
+          "required": false,
+          "default": null,
+          "description": "Optional course code or ID for the file's course."
+        },
+        {
+          "name": "pages",
+          "type": "string",
+          "required": false,
+          "default": "1",
+          "description": "1-based pages: \"1\", \"2-4\", \"1,3,5-6\", \"all\" (default \"1\")."
+        },
+        {
+          "name": "dpi",
+          "type": "integer",
+          "required": false,
+          "default": 110,
+          "description": "Resolution, 36-300 (default 110; 150-200 for small print)."
+        },
+        {
+          "name": "image_format",
+          "type": "string",
+          "required": false,
+          "default": "png",
+          "description": "\"png\" (default, sharp text) or \"jpeg\" (smaller)."
+        },
+        {
+          "name": "grayscale",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "Render in grayscale (smaller; default False)."
+        },
+        {
+          "name": "include_resource_links",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "Also add a resource link per page (canvas://file/{id}/page/{n}) for clients that read MCP resources (default False)."
+        }
+      ],
+      "returns": "A text block (file, pages, provenance notice) followed by one ImageContent block per page; optional resource links",
+      "examples": [
+        "Show me page 2 of the worksheet",
+        "Render pages 1-3 of the scanned quiz at 150 dpi"
+      ],
+      "notes": "Read-only. Max RENDER_MAX_PAGES pages (default 10) and about 8 MB of images per call; long edge RENDER_MAX_LONG_EDGE px (default 2000)."
+    },
+    {
+      "name": "search_all_courses",
+      "category": "shared",
+      "description": "Search all accessible courses at once: assignment instructions, pages, modules, announcements, syllabi and attachment contents, with course/type/date filters",
+      "parameters": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "description": "Words to find, e.g. \"lab report rubric\" (word-start matching, case-insensitive; the exact phrase ranks higher)."
+        },
+        {
+          "name": "course_identifiers",
+          "type": "array",
+          "required": false,
+          "default": null,
+          "description": "Limit to these courses (codes or IDs). Default: all active courses."
+        },
+        {
+          "name": "content_types",
+          "type": "array",
+          "required": false,
+          "default": null,
+          "description": "Any of assignments, pages, modules, announcements, syllabus, files, discussions. Default: all except discussions."
+        },
+        {
+          "name": "start_date",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "description": "Only items dated on/after this (YYYY-MM-DD or ISO 8601). Uses due date, post date or last update; undated items such as the syllabus and modules are left out when a date is given."
+        },
+        {
+          "name": "end_date",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "description": "Only items dated on/before this."
+        },
+        {
+          "name": "include_concluded",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "Also search concluded (past) courses. Default False."
+        },
+        {
+          "name": "search_file_contents",
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "Open attachments and search inside them (default True). False matches file names only."
+        },
+        {
+          "name": "max_results",
+          "type": "integer",
+          "required": false,
+          "default": 20,
+          "description": "Results to return, 1-50 (default 20)."
+        }
+      ],
+      "returns": "Ranked matches with type, fenced title and excerpt, course, date, IDs (assignment_id, page_url, file_id, ...), Canvas URL, and a Coverage section listing anything not searched",
+      "examples": [
+        "Find everything about the titration lab in my courses",
+        "Where did any teacher mention the field trip form this month?"
+      ],
+      "notes": "Read-only, no persistent index (per-caller in-memory cache). Falls back to files linked from content when file lists are hidden and to module-linked pages when the Pages tab is disabled. Attachment contents use the text layer only (no OCR). Bounded by SEARCH_MAX_CONCURRENCY, SEARCH_MAX_FILES and SEARCH_TIMEOUT_SEC; throttled reads are retried."
+    },
+    {
+      "name": "get_assignment_context",
+      "category": "shared",
+      "description": "Everything needed to understand an assignment in one call: instructions, deadlines, submission requirements, your submission state, rubric, attachments with extracted text, and linked Canvas resources",
+      "parameters": [
+        {
+          "name": "course_identifier",
+          "type": "string | integer",
+          "required": true,
+          "description": "Course code or Canvas ID."
+        },
+        {
+          "name": "assignment_id",
+          "type": "string | integer",
+          "required": true,
+          "description": "Canvas assignment ID."
+        },
+        {
+          "name": "include_attachment_text",
+          "type": "boolean",
+          "required": false,
+          "default": true,
+          "description": "Extract the text of linked files (default True)."
+        },
+        {
+          "name": "max_attachment_chars",
+          "type": "integer",
+          "required": false,
+          "default": 8000,
+          "description": "Characters of text per attachment (default 8000)."
+        },
+        {
+          "name": "max_total_chars",
+          "type": "integer",
+          "required": false,
+          "default": 60000,
+          "description": "Budget for attachment and linked-page text together (default 60000; the instructions themselves are always complete)."
+        },
+        {
+          "name": "ocr",
+          "type": "string",
+          "required": false,
+          "default": "auto",
+          "description": "For attachments: \"auto\" (OCR scanned pages, up to 5 per file; default), \"force\", or \"off\"."
+        }
+      ],
+      "returns": "Sections: Deadlines, Submission requirements, Your submission, Instructions, Rubric, Quiz/Discussion prompt, Module placement, Attachments (text), Linked Canvas resources, Links to other sites, Exact dates JSON, Sources, Could not retrieve",
+      "examples": [
+        "Explain what I need to do for assignment 161238 in AP Physics",
+        "What are the requirements and rubric for the lab report?"
+      ],
+      "notes": "Read-only. External links are listed, never fetched. Declares anthropic/maxResultSizeChars=500000."
     }
   ],
   "workflows": [

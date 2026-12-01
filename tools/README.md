@@ -2578,6 +2578,128 @@ Read a course file and return its content directly in the response as base64. Un
 
 ---
 
+### Documents, cross-course search and assignment context
+
+Four read-only tools for working with course material as text and images rather
+than raw bytes. They take Canvas IDs only (never a local path or a URL), every
+file read is authorized by Canvas with the caller's own token (cached bytes are
+reused only after a fresh permission check), parsing runs in isolated worker
+processes with time and memory limits, and everything authored in Canvas
+(file names, extracted text, excerpts, rubric text) is fenced as untrusted
+content. Settings: `DOCUMENT_*`, `OCR_*`, `RENDER_*` and `SEARCH_*` in
+`env.template`.
+
+#### `extract_file_text`
+Readable text from a Canvas file: PDF, Word (DOCX), PowerPoint (PPTX), Excel
+(XLSX), plain text (TXT, CSV, Markdown, JSON, ...), HTML, and images. Structure
+is kept: `--- Page N ---` markers for PDFs (with the printed page label when it
+differs) and for Word page breaks, `--- Slide N: title ---` with speaker notes,
+`--- Sheet N: name ---` with tab-separated rows, Word headings as `#`, bullets
+as `- ` and tables as `| a | b |`. Scanned PDF pages (no text layer) and image
+files are read with OCR when the server has an engine (`OCR_BACKEND`:
+tesseract, or the `canvas-mcp[ocr]` extra). Legacy `.doc/.ppt/.xls` files are
+refused with an explanation.
+
+**Parameters:**
+- `file_id`: Canvas file ID (from `list_course_files`, `list_module_items`, `search_all_courses` or `get_assignment_context`)
+- `course_identifier` (optional): the file's course; omit to read by file ID alone
+- `pages` (optional): `"3"`, `"1-5"`, `"2,4,7-9"`, `"10-"` — pages, slides or sheets (default all)
+- `max_chars` (optional): characters returned (default 20000, max 200000)
+- `offset` (optional): character offset to continue a truncated read (default 0)
+- `ocr` (optional): `auto` (OCR pages without a text layer; default), `force`, `off`
+
+**Returns:** File name, type, size, course, link, page count and the pages
+returned, how the text was obtained (text layer / OCR on which pages), the
+character window, and exact continuation arguments when the text was cut.
+
+---
+
+#### `render_pdf_pages`
+Renders PDF pages (or an image file, as one page) as **native MCP image
+content** — `ImageContent` blocks, not base64 inside text — so multimodal
+clients can look at worksheets, diagrams, equations, handwriting and scans.
+A text block before the images says they show Canvas-authored content.
+
+**Parameters:**
+- `file_id`: Canvas file ID of a PDF or image
+- `course_identifier` (optional): the file's course
+- `pages` (optional): `"1"` (default), `"2-4"`, `"1,3"`, `"all"`
+- `dpi` (optional): 36–300 (default 110; use 150–200 for small print)
+- `image_format` (optional): `png` (default) or `jpeg`; a PNG over 4 MB is sent as JPEG
+- `grayscale` (optional): default false
+- `include_resource_links` (optional): also add `canvas://file/{id}/page/{n}` resource links (default false)
+
+**Limits:** `RENDER_MAX_PAGES` pages per call (default 10), long edge
+`RENDER_MAX_LONG_EDGE` px (default 2000), about 8 MB of images per call; the
+response names the pages to request next.
+
+---
+
+#### `search_all_courses`
+One query across every course you can see — assignment instructions, pages,
+modules and module items, announcements, syllabi, and the *contents* of
+attachments (PDF, DOCX, PPTX, XLSX, text, HTML; text layer only) — ranked, with
+an excerpt, the course, a Canvas link and the IDs other tools need. There is no
+persistent index: listings and extracted text are cached in memory per caller
+for a few minutes (`CACHE_TTL`, `DOCUMENT_CACHE_TTL`).
+
+Where students cannot list a course's files (HTTP 403) the search opens files
+linked from course content instead, and where the Pages tab is disabled it reads
+the pages linked from modules. Everything that could not be searched is listed
+under **Coverage**, grouped by reason, so a partial answer is never presented
+as complete.
+
+**Parameters:**
+- `query`: words to find (word-start, case-insensitive; the exact phrase ranks higher)
+- `course_identifiers` (optional): limit to these courses (codes or IDs)
+- `content_types` (optional): any of `assignments`, `pages`, `modules`, `announcements`, `syllabus`, `files`, `discussions` (default: all but `discussions`)
+- `start_date` / `end_date` (optional): `YYYY-MM-DD` or ISO 8601; filters on due/post/update date, and leaves out undated items (syllabus, modules)
+- `include_concluded` (optional): also search past courses (default false)
+- `search_file_contents` (optional): open attachments (default true)
+- `max_results` (optional): 1–50 (default 20)
+
+**Limits:** courses are read `SEARCH_MAX_CONCURRENCY` at a time (default 4),
+Canvas throttling (429, or 403 "Rate Limit Exceeded") is retried with jittered
+backoff, at most `SEARCH_MAX_FILES` attachments are opened per search (default
+40; files whose names match, then files linked from matching items, first), and
+the search returns what it has after `SEARCH_TIMEOUT_SEC` (default 120).
+
+---
+
+#### `get_assignment_context`
+Everything needed to understand one assignment in a single call: instructions;
+every date (due, availability window, per-section dates, discussion
+checkpoints, lock state and explanation); submission requirements (types,
+allowed file extensions, attempts, points, grading type, group and peer-review
+settings, external tool URL); your own submission state; the rubric with
+criteria and ratings; quiz settings (never the questions) or the discussion
+prompt; module placement with previous/next items; the text of every attached
+or linked Canvas file (OCR for scanned pages, up to 5 per file); linked Canvas
+pages (excerpt), assignments, quizzes and discussions; and links to other sites,
+listed but never opened. Ends with **Sources** (each Canvas request used) and
+**Could not retrieve** (each failure with its reason).
+
+**Parameters:**
+- `course_identifier`: course code or ID
+- `assignment_id`: Canvas assignment ID
+- `include_attachment_text` (optional): default true
+- `max_attachment_chars` (optional): per attachment (default 8000)
+- `max_total_chars` (optional): budget for attachment and linked-page text (default 60000; the instructions are always complete)
+- `ocr` (optional): `auto` (default), `force`, `off`
+
+---
+
+#### MCP resources for files
+
+For clients that browse or attach MCP resources, the same content is offered as
+resource templates. Tool results remain the primary path, because clients
+differ in resource support.
+
+- `canvas://file/{file_id}/text` — extracted text (first 100,000 characters), `text/plain`
+- `canvas://file/{file_id}/page/{page}` — one PDF page as a PNG (110 dpi), `image/png`
+
+---
+
 ### Conversations (Inbox)
 
 #### `list_conversations`

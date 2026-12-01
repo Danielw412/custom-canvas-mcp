@@ -12,6 +12,10 @@ from ..core.validation import validate_params
 
 def register_resources_and_prompts(mcp: FastMCP) -> None:
     """Register all MCP resources and prompts."""
+    from ..tools.documents import register_document_resources
+
+    # canvas://file/{file_id}/text and canvas://file/{file_id}/page/{page}
+    register_document_resources(mcp)
 
     @mcp.resource(
         name="course-syllabus",

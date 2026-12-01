@@ -263,6 +263,40 @@ class Config:
         self.max_concurrent_requests = _int_env("MAX_CONCURRENT_REQUESTS", 10)
         self.read_file_max_size_mb = _float_env("READ_FILE_MAX_SIZE_MB", 100.0)
 
+        # Document tools (extract_file_text, render_pdf_pages, attachment search
+        # in search_all_courses, get_assignment_context). Files are processed in
+        # memory and never written to disk except as a private temporary image
+        # handed to the tesseract OCR binary.
+        self.document_max_file_mb = _float_env("DOCUMENT_MAX_FILE_MB", 50.0)
+        # Office files are zip archives: refuse ones that inflate past this.
+        self.document_max_uncompressed_mb = _float_env("DOCUMENT_MAX_UNCOMPRESSED_MB", 250.0)
+        # Per-credential in-memory cache of downloaded bytes and extracted text.
+        # 0 disables it.
+        self.document_cache_mb = max(0, _int_env("DOCUMENT_CACHE_MB", 64))
+        self.document_cache_ttl = max(0, _int_env("DOCUMENT_CACHE_TTL", 900))
+        # Parsing, rendering and OCR jobs that may run at the same time.
+        self.document_workers = max(1, _int_env("DOCUMENT_WORKERS", 2))
+        # Wall-clock limit for one parse/render/OCR job (see core/doc_workers.py).
+        self.document_job_timeout_sec = max(5, _int_env("DOCUMENT_JOB_TIMEOUT_SEC", 180))
+        # OCR: auto (tesseract if installed, else rapidocr if installed),
+        # tesseract, rapidocr or off.
+        self.ocr_backend = os.getenv("OCR_BACKEND", "auto").strip().lower() or "auto"
+        self.ocr_tesseract_cmd = os.getenv("OCR_TESSERACT_CMD", "tesseract").strip() or "tesseract"
+        self.ocr_language = os.getenv("OCR_LANGUAGE", "eng").strip() or "eng"
+        self.ocr_max_pages = max(0, _int_env("OCR_MAX_PAGES", 10))
+        self.ocr_timeout_sec = max(1, _int_env("OCR_TIMEOUT_SEC", 60))
+        self.ocr_threads = max(1, _int_env("OCR_THREADS", 2))
+        self.render_max_pages = max(1, _int_env("RENDER_MAX_PAGES", 10))
+        self.render_max_long_edge = max(256, _int_env("RENDER_MAX_LONG_EDGE", 2000))
+        # search_all_courses: courses fetched at once (each still goes through
+        # the MAX_CONCURRENT_REQUESTS limiter) and files whose contents one
+        # search may download.
+        self.search_max_concurrency = max(1, _int_env("SEARCH_MAX_CONCURRENCY", 4))
+        self.search_max_files = max(0, _int_env("SEARCH_MAX_FILES", 40))
+        # Wall-clock budget for one search; past it, partial results are
+        # returned with the unfinished parts listed under Coverage.
+        self.search_timeout_sec = max(10, _int_env("SEARCH_TIMEOUT_SEC", 120))
+
         # Additional read API surface is an explicit operator choice (#421).
         self.discussion_graphql_enabled = _bool_env("DISCUSSION_GRAPHQL_ENABLED", False)
 
@@ -315,6 +349,16 @@ class Config:
         # X-MCP-Access-Key header. Empty disables the gate (rely on external
         # auth). stdio mode ignores this entirely.
         self.mcp_access_keys = _parse_keys(os.getenv("MCP_ACCESS_KEYS", ""))
+
+        # Single-operator HTTP mode (opt-in; off unless both are set). Keys in
+        # MCP_OPERATOR_ACCESS_KEYS pass the access-key gate like MCP_ACCESS_KEYS;
+        # a request authenticated with one of them that sends no X-Canvas-Token
+        # acts with the operator's own Canvas token, read once at startup from
+        # CANVAS_HTTP_OPERATOR_TOKEN_FILE (a 0600 file). Ordinary access keys
+        # still need X-Canvas-Token. For a server that only its owner uses,
+        # this keeps the Canvas token on the server instead of in every client.
+        self.mcp_operator_access_keys = _parse_keys(os.getenv("MCP_OPERATOR_ACCESS_KEYS", ""))
+        self.canvas_http_operator_token_file = os.getenv("CANVAS_HTTP_OPERATOR_TOKEN_FILE", "").strip()
 
         # Secure-by-default: in HTTP mode, an unconfigured key gate makes the
         # server exit unless the operator EXPLICITLY opts into unauthenticated

@@ -74,6 +74,7 @@ READ_TOOL_CONTENT_POLICIES: dict[str, ReadToolContentPolicy] = {
     ),
     "download_course_file": _fenced("fence_untrusted_inline"),
     "extract_peer_review_dataset": _fenced("fence_untrusted_fields"),
+    "extract_file_text": _fenced("_format_extraction"),
     "fetch_ufixit_report": _fenced("fence_untrusted"),
     "find_message_recipients": _fenced("_recipient_match"),
     "format_accessibility_summary": _fenced(
@@ -86,6 +87,7 @@ READ_TOOL_CONTENT_POLICIES: dict[str, ReadToolContentPolicy] = {
     ),
     "get_assignment_analytics": _fenced("fence_untrusted_inline"),
     "get_student_submission": _fenced("fence_untrusted"),
+    "get_assignment_context": _fenced("fence_untrusted", "fence_untrusted_inline"),
     "get_assignment_details": _fenced("fence_untrusted"),
     "get_calendar_event": _fenced("_format_event"),
     "get_conversation_details": _fenced("_fence_conversation_fields"),
@@ -160,7 +162,9 @@ READ_TOOL_CONTENT_POLICIES: dict[str, ReadToolContentPolicy] = {
     "list_users": _fenced("fence_untrusted_inline"),
     "parse_ufixit_violations": _fenced("fence_untrusted_fields"),
     "read_course_file": _fenced("fence_untrusted"),
+    "render_pdf_pages": _fenced("_render_result"),
     "scan_course_content_accessibility": _fenced("fence_untrusted_fields"),
+    "search_all_courses": _fenced("_render"),
     "search_canvas_tools": _safe(
         "Returns registered tool and bundled source metadata, not Canvas content."
     ),
@@ -173,6 +177,14 @@ RESOURCE_CONTENT_POLICIES: dict[str, ReadToolContentPolicy] = {
     "assignment-description": _fenced("fence_untrusted"),
     "code-api-file": _safe(
         "Returns bundled local TypeScript/JavaScript source, not Canvas-authored content."
+    ),
+    "file-text": _fenced("_format_extraction"),
+    # A PNG blob has no text channel to fence. The tool form of the same render
+    # (render_pdf_pages) puts a provenance notice before every image; resource
+    # readers get the image alone, so this is recorded as a reviewed exception.
+    "pdf-page-image": _deferred(
+        "Binary PNG of a Canvas PDF page; images cannot carry a text fence. "
+        "render_pdf_pages adds the provenance notice for tool callers."
     ),
 }
 

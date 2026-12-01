@@ -44,10 +44,12 @@ from .resources import register_resources_and_prompts
 from .tools import (
     register_accessibility_tools,
     register_admin_tools,
+    register_assignment_context_tools,
     register_code_execution_tools,
     register_content_migration_tools,
     register_course_tools,
     register_discovery_tools,
+    register_document_tools,
     register_educator_assignment_tools,
     register_educator_course_tools,
     register_educator_discussion_tools,
@@ -61,6 +63,7 @@ from .tools import (
     register_peer_review_comment_tools,
     register_peer_review_tools,
     register_rubric_tools,
+    register_search_tools,
     register_self_identity_tools,
     register_shared_assignment_tools,
     register_shared_content_tools,
@@ -140,7 +143,71 @@ def _access_key_ok(presented: str, allowed: frozenset[str]) -> bool:
         return False
     # compare_digest against each key; the any() still runs every comparison's
     # constant-time op, avoiding early-exit timing leaks on the matched key.
-    return any(hmac.compare_digest(presented, key) for key in allowed)
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str, which a
+    # caller could otherwise use to turn a bad key into an HTTP 500.
+    presented_bytes = presented.encode("utf-8")
+    return any(hmac.compare_digest(presented_bytes, key.encode("utf-8")) for key in allowed)
+
+
+# Headers that carry credentials. A request that repeats one is refused:
+# dict(scope["headers"]) keeps only the last copy, and which copy a proxy or
+# client library honours differs, so a duplicate is ambiguous by construction.
+_CREDENTIAL_HEADERS = (b"x-mcp-access-key", b"authorization", b"x-canvas-token")
+
+
+def _duplicate_credential_header(raw_headers: Any) -> bool:
+    counts: dict[bytes, int] = {}
+    for name, _value in raw_headers or []:
+        lowered = name.lower()
+        if lowered in _CREDENTIAL_HEADERS:
+            counts[lowered] = counts.get(lowered, 0) + 1
+    return any(count > 1 for count in counts.values())
+
+
+def _presented_access_key(headers: dict[bytes, bytes]) -> str | None:
+    """The MCP access key a request presents, or None when it is ambiguous.
+
+    Accepted as ``X-MCP-Access-Key: <key>`` or ``Authorization: Bearer <key>``
+    (the form Codex's ``bearer_token_env_var`` and most MCP clients send).
+    Both may be present only if they carry the same key.
+    """
+    explicit = headers.get(b"x-mcp-access-key", b"").decode("utf-8", errors="ignore").strip()
+    authorization = headers.get(b"authorization", b"").decode("utf-8", errors="ignore").strip()
+    bearer = ""
+    if authorization[:7].lower() == "bearer ":
+        bearer = authorization[7:].strip()
+    if explicit and bearer and not hmac.compare_digest(explicit.encode("utf-8"), bearer.encode("utf-8")):
+        return None
+    return explicit or bearer
+
+
+# Set by main() in single-operator mode (MCP_OPERATOR_ACCESS_KEYS together with
+# CANVAS_HTTP_OPERATOR_TOKEN_FILE); never set in any other mode.
+_operator_canvas_token: str | None = None
+
+
+def load_operator_token(path: str) -> tuple[str | None, str | None]:
+    """Read the operator's Canvas token file. Returns (token, error)."""
+    import os
+    import stat
+    from pathlib import Path
+
+    target = Path(path).expanduser()
+    try:
+        info = target.stat()
+    except OSError as exc:
+        return None, f"cannot read {target}: {exc.strerror or exc}"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{target} is not a regular file"
+    if os.name == "posix" and info.st_mode & 0o077:
+        return None, f"{target} must not be readable by group or others (run: chmod 600 {target})"
+    try:
+        token = target.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"cannot read {target}: {exc}"
+    if not token or any(ch.isspace() for ch in token):
+        return None, f"{target} must contain exactly one Canvas token"
+    return token, None
 
 
 def _client_principal_id(headers: dict[bytes, bytes]) -> str | None:
@@ -342,8 +409,12 @@ class CanvasCredentialMiddleware:
 
         set_http_request_active(True)
         try:
+            if _duplicate_credential_header(scope.get("headers", [])):
+                await _send_json_error(send, 400, "Repeated credential header")
+                return
             # Parse headers from ASGI scope (list of [name, value] byte pairs)
             headers = dict(scope.get("headers", []))
+            operator_request = False
 
             if config.entra_auth_enabled:
                 # Entra platform-auth path: Azure App Service has already validated
@@ -404,9 +475,13 @@ class CanvasCredentialMiddleware:
             else:
                 # v1 access-key gate (when configured): reject before touching creds.
                 allowed_keys = config.mcp_access_keys
-                if allowed_keys:
-                    presented = headers.get(b"x-mcp-access-key", b"").decode("utf-8", errors="ignore").strip()
-                    if not _access_key_ok(presented, allowed_keys):
+                operator_keys: frozenset[str] = getattr(config, "mcp_operator_access_keys", frozenset())
+                if allowed_keys or operator_keys:
+                    presented = _presented_access_key(headers)
+                    # Evaluate both sets every time (constant-time per key).
+                    ordinary = _access_key_ok(presented or "", allowed_keys)
+                    operator_request = _access_key_ok(presented or "", operator_keys)
+                    if not (ordinary or operator_request):
                         await _send_json_error(send, 401, "Invalid or missing X-MCP-Access-Key")
                         return
 
@@ -414,6 +489,13 @@ class CanvasCredentialMiddleware:
 
             if b"x-canvas-url" in headers:
                 log_warning("Ignoring X-Canvas-URL header; Canvas API URL is server-pinned")
+
+            if b"x-canvas-token" not in headers and operator_request and _operator_canvas_token:
+                # Single-operator mode: an operator key without its own Canvas
+                # token acts as the operator (see load_operator_token/main()).
+                # A present-but-blank X-Canvas-Token is a client error, not a
+                # request to borrow the operator's token.
+                token = _operator_canvas_token
 
             if not token:
                 await _send_json_error(send, 401, "Missing X-Canvas-Token header")
@@ -464,6 +546,10 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     register_discovery_tools(mcp)
     # Caller-scoped identity: needs no roster permission, so every profile gets it.
     register_self_identity_tools(mcp)
+    # Read-only document, search and assignment-context tools (every profile).
+    register_document_tools(mcp)
+    register_search_tools(mcp)
+    register_assignment_context_tools(mcp)
 
     # Student-specific tools
     if role in ("student", "all"):
@@ -617,7 +703,7 @@ def main() -> None:
         "--role",
         choices=["student", "educator", "all"],
         default=None,
-        help="Tool profile: student (~51 tools), educator (~96 tools), all (default: all)"
+        help="Tool profile: student (~55 tools), educator (~100 tools), all (default: all)"
     )
     parser.add_argument(
         "--list-grants",
@@ -702,7 +788,35 @@ def main() -> None:
                     "tenant identity deliberately."
                 )
                 sys.exit(1)
-        if not config.entra_auth_enabled and not config.mcp_access_keys:
+        if config.mcp_operator_access_keys or config.canvas_http_operator_token_file:
+            # Single-operator mode needs both halves, and never mixes with the
+            # Entra identity path (whose callers are other people).
+            if config.entra_auth_enabled:
+                log_error(
+                    "MCP_OPERATOR_ACCESS_KEYS / CANVAS_HTTP_OPERATOR_TOKEN_FILE cannot be "
+                    "combined with ENTRA_AUTH_ENABLED. Refusing to start."
+                )
+                sys.exit(1)
+            if not (config.mcp_operator_access_keys and config.canvas_http_operator_token_file):
+                log_error(
+                    "Single-operator mode needs both MCP_OPERATOR_ACCESS_KEYS and "
+                    "CANVAS_HTTP_OPERATOR_TOKEN_FILE. Refusing to start."
+                )
+                sys.exit(1)
+            if config.mcp_operator_access_keys & config.mcp_access_keys:
+                log_error("A key may not be in both MCP_ACCESS_KEYS and MCP_OPERATOR_ACCESS_KEYS.")
+                sys.exit(1)
+            token, token_error = load_operator_token(config.canvas_http_operator_token_file)
+            if token is None:
+                log_error(f"CANVAS_HTTP_OPERATOR_TOKEN_FILE: {token_error}. Refusing to start.")
+                sys.exit(1)
+            global _operator_canvas_token
+            _operator_canvas_token = token
+            log_warning(
+                "Single-operator mode: requests that present an operator access key "
+                "and no X-Canvas-Token act with the operator's Canvas token."
+            )
+        if not config.entra_auth_enabled and not (config.mcp_access_keys or config.mcp_operator_access_keys):
             # Secure-by-default: refuse to start an ungated endpoint unless the
             # operator has explicitly accepted that external auth fronts it.
             # Student education records are FERPA "Sensitive" data (U of I DAT01)

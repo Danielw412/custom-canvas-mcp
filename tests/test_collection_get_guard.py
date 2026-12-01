@@ -43,6 +43,10 @@ SINGLE_OBJECT_PATHS: dict[str, str] = {
     "/courses/{}/quizzes/{}/submission": (
         "Get the quiz submission: one object wrapping the caller's own live record"
     ),
+    "/courses/{}/module_item_sequence": (
+        "one object for a single asset (asset_type/asset_id): its module items "
+        "with prev/next and their modules; not paginated"
+    ),
 }
 
 # (file under tools/, function) -> "test file::test name" proving the reader

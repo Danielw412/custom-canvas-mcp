@@ -2,6 +2,7 @@
 
 from .accessibility import register_accessibility_tools
 from .admin_tools import register_admin_tools
+from .assignment_context import register_assignment_context_tools
 from .assignments import (
     register_educator_assignment_tools,
     register_shared_assignment_tools,
@@ -18,6 +19,7 @@ from .discussions import (
     register_educator_discussion_tools,
     register_shared_discussion_tools,
 )
+from .documents import register_document_tools
 from .enrollment import register_enrollment_tools
 from .files import register_educator_file_tools, register_shared_file_tools
 from .group_creation import register_group_creation_tools
@@ -30,6 +32,7 @@ from .pages import register_educator_page_crud_tools, register_page_tools
 from .peer_review_comments import register_peer_review_comment_tools
 from .peer_reviews import register_peer_review_tools
 from .rubrics import register_rubric_tools
+from .search import register_search_tools
 from .self_identity import register_self_identity_tools
 from .student_calendar import register_student_calendar_tools
 from .student_feed import register_student_feed_tools
@@ -42,11 +45,13 @@ from .student_write import register_student_write_tools
 
 __all__ = [
     'register_accessibility_tools',
+    'register_assignment_context_tools',
     'register_admin_tools',
     'register_code_execution_tools',
     'register_content_migration_tools',
     'register_course_tools',
     'register_discovery_tools',
+    'register_document_tools',
     'register_enrollment_tools',
     'register_group_creation_tools',
     'register_educator_assignment_tools',
@@ -60,6 +65,7 @@ __all__ = [
     'register_peer_review_comment_tools',
     'register_peer_review_tools',
     'register_rubric_tools',
+    'register_search_tools',
     'register_self_identity_tools',
     'register_shared_assignment_tools',
     'register_shared_content_tools',

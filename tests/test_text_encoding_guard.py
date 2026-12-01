@@ -46,6 +46,13 @@ SCANNED_DIRS = ("src/canvas_mcp", "tests")
 # Add an entry only with the reason the host code page is the right answer
 # there, which for repository-owned text is essentially never.
 ENCODING_LESS_ALLOWED: dict[str, str] = {
+    # PIL.Image.open reads binary image data from a byte stream; it has no
+    # encoding parameter, and the guard only sees the method name "open".
+    "src/canvas_mcp/core/documents.py:open_image": "PIL.Image.open on bytes (binary image decode)",
+    "tests/tools/document_fixtures.py:scanned_pdf": "PIL.Image.open on bytes (binary image decode)",
+    "tests/tools/test_document_tools.py:test_native_image_content_on_the_wire": (
+        "PIL.Image.open on bytes (binary image decode)"
+    ),
     "tests/test_text_encoding_guard.py:"
     "test_an_encoding_less_read_is_decoded_by_the_host_code_page": (
         "the control below, which must stay encoding-less to show what a bare "

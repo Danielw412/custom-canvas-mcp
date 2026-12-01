@@ -1,0 +1,39 @@
+# systemd *user* unit for a single-user canvas-mcp server.
+# deploy/self-hosted/install.sh replaces @REPO@ and @PORT@ and installs it as
+# ~/.config/systemd/user/canvas-mcp.service. With lingering on
+# (loginctl enable-linger $USER) it starts at boot without a login session.
+[Unit]
+Description=Canvas MCP server (127.0.0.1:@PORT@; tailnet via tailscale serve, ChatGPT via tunnel)
+Documentation=file://@REPO@/deploy/self-hosted/README.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=exec
+WorkingDirectory=@REPO@
+# Settings and the operator access keys (chmod 600). The Canvas token itself is
+# a separate 0600 file named by CANVAS_HTTP_OPERATOR_TOKEN_FILE.
+EnvironmentFile=%h/.config/canvas-mcp/server.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=@REPO@/.venv/bin/canvas-mcp-server --transport streamable-http --host 127.0.0.1 --port @PORT@
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# Resource limits cover the document worker processes too (same cgroup).
+MemoryMax=2G
+TasksMax=256
+CPUWeight=80
+
+# Hardening: the server writes nothing outside its private /tmp.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target
