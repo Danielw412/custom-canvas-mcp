@@ -251,6 +251,17 @@ class TestDownloadBoundaries:
         canvas.downloads[record["url"]] = ("encoded", "deflate", packer.compress(b"Deflated notes") + packer.flush())
         assert "Deflated notes" in await self._run(canvas, mcp)
 
+    async def test_data_after_a_deflate_stream_is_refused(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5, content_type="text/plain")
+        canvas.downloads[record["url"]] = ("encoded", "deflate", zlib.compress(b"part one") + zlib.compress(b"two"))
+        result = await self._run(canvas, mcp)
+        assert result.startswith("Error:") and "corrupt" in result
+
+    async def test_gzip_zero_padding_is_ignored(self, canvas, mcp):
+        record = canvas.add_file(7, b"", "a.txt", course_id=5, content_type="text/plain")
+        canvas.downloads[record["url"]] = ("encoded", "gzip", gzip.compress(b"Padded notes") + b"\0" * 64)
+        assert "Padded notes" in await self._run(canvas, mcp)
+
     async def test_redirect_bodies_are_never_read(self, canvas, mcp, monkeypatch):
         monkeypatch.setenv("DOCUMENT_MAX_FILE_MB", "1")
         reset_config()

@@ -265,7 +265,7 @@ def parse_page_ranges(spec: str | None, total: int, unit: str = "page") -> tuple
             start = end = int(start_text)
         else:
             start = int(start_text) if start_text else 1
-            end = int(end_text) if end_text else total
+            end = int(end_text) if end_text else max(total, start)
         if start < 1 or end < start:
             raise DocumentError(
                 f"Invalid {unit} range {part.strip()!r}: {unit}s are numbered from 1."
@@ -332,6 +332,9 @@ class Extraction:
     #: Set by each extractor when it actually discarded text or skipped units
     #: at the server's limits (with a note saying where).
     truncated: bool = False
+    #: False when ``total_units`` only counts units read before the extraction
+    #: limit (a Word file's pages are known only up to where reading stopped).
+    total_known: bool = True
 
     @property
     def incomplete(self) -> bool:
@@ -697,14 +700,26 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
     def page_has_content() -> bool:
         return any(line.strip() for line in pages_text[-1])
 
+    def add(text: str) -> bool:
+        """Append within the extraction budget; returns False once text was cut."""
+        nonlocal produced, cut
+        room = MAX_EXTRACTED_CHARS - produced
+        if len(text) > room:
+            cut = True
+            text = text[: max(0, room)]
+        pages_text[-1].append(text)
+        produced += len(text)
+        return not cut
+
     for block in _docx_blocks(document.element.body):
-        if produced >= MAX_EXTRACTED_CHARS:
+        if cut or produced >= MAX_EXTRACTED_CHARS:
             cut = True  # blocks remain unread
             break
         if block.tag == f"{_W}tbl":
-            lines = _docx_table_lines(block)
-            pages_text[-1].extend(lines + [""])
-            produced += sum(len(line) for line in lines)
+            for table_line in _docx_table_lines(block):
+                if not add(table_line):
+                    break
+            pages_text[-1].append("")
             continue
         prefix = _docx_paragraph_prefix(block, style_names)
         fragments = _docx_runs(block)
@@ -712,8 +727,7 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         for fragment in fragments:
             if fragment is _PAGE_BREAK:
                 if "".join(line).strip():
-                    pages_text[-1].append(prefix + "".join(line).strip())
-                    produced += len(pages_text[-1][-1])
+                    add(prefix + "".join(line).strip())
                     prefix = ""
                 line = []
                 # Word writes an explicit break and then a rendered break for
@@ -724,16 +738,20 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
                 continue
             line.append(fragment)
         full = "".join(line).strip()
-        text = full[: max(0, MAX_EXTRACTED_CHARS - produced)]
-        cut = cut or len(text) < len(full)
-        if text:
-            pages_text[-1].append(prefix + text)
-            produced += len(text)
+        if full:
+            add(prefix + full)
             if prefix.startswith("#"):
                 pages_text[-1].append("")
 
+    by_page = bool(pages) and str(pages).strip().lower() not in ("", "all", "1")
     if breaks == 0:
-        if pages and str(pages).strip().lower() not in ("", "all", "1"):
+        if by_page:
+            if cut:
+                raise DocumentError(
+                    "This Word document reaches the server's extraction limit before its "
+                    "first saved page break, so it cannot be selected by page; only its "
+                    "beginning can be read (omit 'pages')."
+                )
             raise DocumentError(
                 "This Word document has no saved page breaks, so it cannot be "
                 "selected by page. Omit 'pages' and use offset/max_chars instead."
@@ -749,21 +767,23 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
     total = len(pages_text)
     reaches_cut = False
     if cut:
-        # Reading stopped on page ``total``, so the real page count is unknown:
-        # a request for a later page is cut content, not a page "past the end".
+        # Reading stopped on page ``total``: pages are known only that far, so
+        # the selection is checked against what was read, and a request for a
+        # later page is cut content, not a page "past the end".
         if not pages or str(pages).strip().lower() == "all":
-            reaches_cut = True
+            selected, reaches_cut = list(range(1, total + 1)), True
         else:
             wanted, _ = parse_page_ranges(pages, total + 100_000, "page")
+            selected = [n for n in wanted if n <= total]
             reaches_cut = wanted[-1] >= total
-            if wanted[0] > total:
+            if not selected:
                 raise DocumentError(
                     f"Only pages 1-{total} of this Word document fit within the server's "
                     f"extraction limit; page {wanted[0]} was not read."
                 )
-    selected, notes = parse_page_ranges(pages, total, "page")
-    if cut:
-        notes = []  # "past the end" would be wrong: the document continues
+        notes: list[str] = []
+    else:
+        selected, notes = parse_page_ranges(pages, total, "page")
     segments = [
         Segment(
             number=n, heading=f"Page {n}", text=_clean_lines("\n".join(pages_text[n - 1])), method="docx"
@@ -774,15 +794,13 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         "Word page numbers come from the page breaks saved in the file by the "
         "last program that laid it out; they can differ slightly from a printout."
     )
-    # Text stops on page ``total``; a selection that reaches it (or asks for
-    # later pages) is missing content.
-    truncated = reaches_cut
-    if truncated:
+    if reaches_cut:
         notes.append(
             f"The document was cut at the server's extraction limit on page {total}; "
             "later pages were not read, so the page count is incomplete."
         )
-    return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes, truncated=truncated)
+    return Extraction(kind="docx", unit="page", total_units=total, segments=segments, notes=notes,
+                      truncated=reaches_cut, total_known=not cut)
 
 
 def _pptx_shape_lines(shape: Any, lines: list[str], skip_id: int | None, counters: dict[str, int]) -> None:

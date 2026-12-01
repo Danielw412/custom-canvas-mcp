@@ -331,7 +331,7 @@ async def _attachment_section(
         budget[0] -= len(cut.text)
         units = ""
         if extraction.unit and extraction.total_units is not None:
-            units = f", {extraction.total_units} {extraction.unit}(s)"
+            units = f", {extraction.total_units}{'' if extraction.total_known else '+'} {extraction.unit}(s)"
         lines.append(
             f"### {fence_untrusted_inline(file.display_name, 'file name')} "
             f"(file_id={file.file_id}, {KIND_LABELS.get(extraction.kind, extraction.kind)}{units})"

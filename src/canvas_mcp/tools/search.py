@@ -274,6 +274,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
             sink.append(item)
     module_pages: dict[str, str] = {}
     pages_list_failed: list[str] = []
+    page_found = asyncio.Event()  # set whenever modules() finds another page link
 
     def note(kind: str, error: str) -> None:
         coverage.problem(f"{kind} not searched: {_short_reason(error)}", code)
@@ -358,6 +359,7 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                     })
                 if entry_type == "Page" and entry.get("page_url"):
                     module_pages.setdefault(str(entry["page_url"]), module_name)
+                    page_found.set()
                 ids = {"module_id": module_id, "module_item_id": str(entry["id"])}
                 if entry.get("content_id") is not None:
                     ids["content_id"] = str(entry["content_id"])
@@ -438,73 +440,96 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
             done.add("pages")
             return
         # Where the Pages tab is disabled for students, module items are the
-        # only route to a course's pages: as soon as modules are read (not
-        # after every other category), read the pages they link.
-        if modules_job is not None:
-            await modules_job
+        # only route to a course's pages. Each page is requested as soon as a
+        # module links it, so neither another category nor a slow module can
+        # hold back the pages already found.
         reason = _short_reason(pages_list_failed[0])
-        slugs = [slug for slug in module_pages if not path_segment_error("page", slug)][:MAX_MODULE_PAGES]
-        if not slugs:
-            done.add("pages")
+        started: set[str] = set()
+        reads: list[asyncio.Future[bool]] = []
+
+        async def fallback_page(slug: str) -> bool:
+            result = await _read_page(course_id, slug, deadline)
+            if isinstance(result, dict) and result.get("url"):
+                emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
+                return True
+            # Recorded on arrival, so a stalled sibling cannot hide it.
+            error = result if isinstance(result, str) else "unexpected response from Canvas"
+            coverage.problem(f"Some pages linked from modules could not be read ({_short_reason(error)})", code)
+            return False
+
+        def start_new_reads() -> None:
+            for slug in list(module_pages):
+                if slug in started or len(started) >= MAX_MODULE_PAGES or path_segment_error("page", slug):
+                    continue
+                started.add(slug)
+                reads.append(asyncio.ensure_future(fallback_page(slug)))
+
+        try:
+            while modules_job is not None and not modules_job.done():
+                start_new_reads()
+                waiter: asyncio.Future[Any] = asyncio.ensure_future(page_found.wait())
+                watched: set[asyncio.Future[Any]] = {modules_job, waiter}
+                try:
+                    await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    waiter.cancel()
+                page_found.clear()
+            start_new_reads()
+            pages_read = sum(await asyncio.gather(*reads))
+        finally:
+            unfinished = [read for read in reads if not read.done()]
+            for read in unfinished:
+                read.cancel()
+            if unfinished:
+                await asyncio.gather(*unfinished, return_exceptions=True)
+        done.add("pages")
+        if not started:
             if "pages" in types:
                 note("Pages", pages_list_failed[0])
             else:  # pages were read only to find the files they link to
                 coverage.problem(f"Pages list {reason}; files linked only from course pages may be missing", code)
             return
-        failures: list[str] = []
-
-        async def fallback_page(slug: str) -> bool:
-            result = await _read_page(course_id, slug, deadline)
-            if isinstance(result, dict) and result.get("url"):
-                # Emitted on arrival: a stalled sibling cannot hold it back.
-                emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
-                return True
-            failures.append(result if isinstance(result, str) else "unexpected response from Canvas")
-            return False
-
-        pages_read = sum(await asyncio.gather(*(fallback_page(slug) for slug in slugs)))
-        done.add("pages")
-        why = ", ".join(sorted({_short_reason(error) for error in failures}))
         if pages_read == 0:
             consequence = "pages not searched" if "pages" in types else "files linked only from pages may be missing"
             coverage.problem(
-                f"Pages list {reason}, and none of the {len(slugs)} pages linked from modules could be read "
-                f"({why}); {consequence}",
+                f"Pages list {reason}, and none of the {len(started)} pages linked from modules could be read; "
+                f"{consequence}",
                 code,
             )
-            return
-        if "pages" in types:
+        elif "pages" in types:
             coverage.problem(f"Pages list {reason}; searched the pages linked from modules instead", code)
         else:
             coverage.problem(
                 f"Pages list {reason}; files linked from pages were found only through pages linked from modules",
                 code,
             )
-        if failures:
-            coverage.problem(f"Some pages linked from modules could not be read ({why})", code)
         if len(module_pages) > MAX_MODULE_PAGES:
             coverage.problem(f"Only the first {MAX_MODULE_PAGES} module pages were read", code)
 
-    jobs: list[Any] = []
+    jobs: list[asyncio.Future[None]] = []
     modules_job: asyncio.Future[None] | None = None
     if "modules" in read or "pages" in read:
         modules_job = asyncio.ensure_future(modules())
         jobs.append(modules_job)
     if "pages" in read:
-        jobs.append(pages_with_fallback(modules_job))
+        jobs.append(asyncio.ensure_future(pages_with_fallback(modules_job)))
     if "assignments" in read:
-        jobs.append(assignments())
+        jobs.append(asyncio.ensure_future(assignments()))
     if "announcements" in read:
-        jobs.append(topics(True))
+        jobs.append(asyncio.ensure_future(topics(True)))
     if "discussions" in read:
-        jobs.append(topics(False))
+        jobs.append(asyncio.ensure_future(topics(False)))
     if "files" in read:
-        jobs.append(files_list())
+        jobs.append(asyncio.ensure_future(files_list()))
     try:
         await asyncio.gather(*jobs)
     finally:
-        if modules_job is not None and not modules_job.done():
-            modules_job.cancel()
+        # On a failure or the time limit, no category read outlives the course.
+        unfinished = [job for job in jobs if not job.done()]
+        for job in unfinished:
+            job.cancel()
+        if unfinished:
+            await asyncio.gather(*unfinished, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------

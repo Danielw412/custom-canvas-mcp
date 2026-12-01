@@ -410,10 +410,72 @@ class TestReviewRegressions:
     async def test_unreadable_fallback_pages_are_reported_as_such(self, canvas, search):
         canvas.routes["/courses/1/pages/safety-rules"] = http_error(500)
         text = await search(query="endpoint", content_types=["files"], search_file_contents=False)
-        assert ("none of the 1 pages linked from modules could be read (Canvas returned HTTP 500); "
+        assert ("none of the 1 pages linked from modules could be read; "
                 "files linked only from pages may be missing: CHEM 101") in text
+        assert "Some pages linked from modules could not be read (Canvas returned HTTP 500): CHEM 101" in text
         assert "found only through pages linked from modules" not in text
         assert "locked or unpublished" not in text
+
+    async def test_a_slow_module_does_not_hold_back_pages_already_found(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        canvas.routes["/courses/1/modules"].append({"id": 71, "name": "Week 2"})  # items left out
+        real = search_module._read_list
+
+        async def slow_items(endpoint, params, deadline, **kwargs):
+            if endpoint == "/courses/1/modules/71/items":
+                await asyncio.sleep(30)
+            return await real(endpoint, params, deadline, **kwargs)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", slow_items)
+        text = await search(query="goggles", search_file_contents=False)
+        assert "page_url=safety-rules" in text
+
+    async def test_a_failed_page_is_reported_even_when_a_sibling_stalls(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        canvas.routes["/courses/1/modules"][0]["items"].append(
+            {"id": 703, "type": "Page", "title": "Slow page", "page_url": "slow-page"},
+        )
+        canvas.routes["/courses/1/pages/safety-rules"] = http_error(403)
+        real = search_module._read_page
+
+        async def one_stalls(course_id, slug, deadline):
+            if slug == "slow-page":
+                await asyncio.sleep(30)
+            return await real(course_id, slug, deadline)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_page", one_stalls)
+        text = await search(query="goggles", search_file_contents=False)
+        assert "Some pages linked from modules could not be read (not visible to you (HTTP 403)): CHEM 101" in text
+
+    async def test_no_request_outlives_a_failed_course(self, canvas, search, monkeypatch):
+        cancelled = []
+        real_list = search_module._read_list
+
+        async def broken_assignments(endpoint, params, deadline, **kwargs):
+            if endpoint == "/courses/1/assignments":
+                await asyncio.sleep(0.2)
+                raise TypeError("malformed record")
+            return await real_list(endpoint, params, deadline, **kwargs)
+
+        async def slow_page(course_id, slug, deadline):
+            try:
+                await asyncio.sleep(30)
+            finally:
+                cancelled.append(slug)
+
+        monkeypatch.setattr(search_module, "_read_list", broken_assignments)
+        monkeypatch.setattr(search_module, "_read_page", slow_page)
+        text = await search(query="titration", search_file_contents=False)
+        assert "Internal error while reading the course (TypeError): CHEM 101" in text
+        assert cancelled == ["safety-rules"]
 
     async def test_files_only_search_reports_page_discovery_gaps(self, canvas, search):
         canvas.routes["/courses/1/modules"] = []  # Pages tab disabled and no module pages

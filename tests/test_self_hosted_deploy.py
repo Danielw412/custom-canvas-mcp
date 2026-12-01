@@ -7,6 +7,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy" / "self-hosted"
 
 
@@ -108,3 +110,59 @@ def test_a_requested_tunnel_that_cannot_run_fails_the_install():
     assert 'tunnel_error="tunnel-client not found' in script
     assert 'tunnel_error="half configured' in script
     assert 'echo "FAIL ChatGPT tunnel: $tunnel_error"' in script
+
+
+def _port_block() -> str:
+    script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
+    return re.search(r"^# 1-65535.*?^\[\[ -z \"\$saved_port\" \]\][^\n]*$", script, re.M | re.S).group(0)
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [(b"8801\n", "8801"), (b"bad\n", "8802"), (b"999999\n", "8802"), (b"\xff\xfe", "8802"), (None, "8802")],
+    ids=["valid", "text", "out-of-range", "binary", "missing"],
+)
+def test_saved_port_or_the_units_port(tmp_path, record, expected):
+    config, units = tmp_path / "config", tmp_path / "units"
+    config.mkdir()
+    units.mkdir()
+    if record is not None:
+        (config / "port").write_bytes(record)
+    unit = (DEPLOY / "canvas-mcp.service").read_text(encoding="utf-8").replace("@PORT@", "8802")
+    (units / "canvas-mcp.service").write_text(unit, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\nCONFIG='{config}' UNITS='{units}'\n{_port_block()}\necho $PORT"],
+        capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_no_readiness_probe_runs_past_the_deadline(tmp_path):
+    functions = _installer_functions("wait_until")
+    result = _bash(functions, 'start=$SECONDS; wait_until 2 bash -c "sleep 4; exit 0" && exit 9; '
+                              "echo $((SECONDS - start))", tmp_path)
+    assert result.returncode == 0 and int(result.stdout.strip()) <= 3
+
+
+def test_a_symlinked_tunnel_env_becomes_a_private_copy(tmp_path):
+    functions = _installer_functions("require_private", "import_secret_file")
+    outside = tmp_path / "outside.env"
+    outside.write_text("CONTROL_PLANE_API_KEY=example\n", encoding="utf-8")
+    outside.chmod(0o600)
+    installed = tmp_path / "tunnel.env"
+    installed.symlink_to(outside)
+    result = _bash(functions, f"import_secret_file '{installed}' '{installed}'", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not installed.is_symlink() and installed.read_text(encoding="utf-8") == outside.read_text(encoding="utf-8")
+    assert installed.stat().st_mode & 0o777 == 0o600
+
+
+def test_check_port_default_ignores_bad_records(tmp_path, monkeypatch):
+    check = _check_module()
+    monkeypatch.setattr(check.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.delenv("CANVAS_MCP_PORT", raising=False)
+    (tmp_path / ".config/canvas-mcp").mkdir(parents=True)
+    for record, expected in ((b"8801\n", "8801"), (b"\xff\xfe", "8800"), (b"999999", "8800"), (b"0", "8800")):
+        (tmp_path / ".config/canvas-mcp/port").write_bytes(record)
+        assert check.default_port() == expected

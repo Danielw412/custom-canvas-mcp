@@ -430,6 +430,68 @@ class TestTruncationIsExplicit:
         with pytest.raises(d.DocumentError, match="page 3 was not read"):
             d.extract(buffer.getvalue(), "docx", pages="3")
 
+    @staticmethod
+    def _three_page_docx() -> bytes:
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("One")
+        document.add_page_break()
+        document.add_paragraph("Page two very long")
+        document.add_page_break()
+        document.add_paragraph("Three")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        return buffer.getvalue()
+
+    def test_docx_page_count_after_a_cut_is_a_lower_bound(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 12)
+        early = d.extract(self._three_page_docx(), "docx", pages="1")
+        assert early.total_units == 2 and not early.total_known
+        open_ended = d.extract(self._three_page_docx(), "docx", pages="1,3-")
+        assert open_ended.selected == [1] and open_ended.truncated
+
+    def test_docx_cut_before_the_first_break_explains_itself(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("A long first paragraph before any page break")
+        document.add_page_break()
+        document.add_paragraph("Second page")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
+        with pytest.raises(d.DocumentError, match="before its first saved page break"):
+            d.extract(buffer.getvalue(), "docx", pages="2")
+
+    def test_docx_tables_and_text_before_a_break_count_toward_the_cap(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        document.add_paragraph("Intro")
+        table = document.add_table(rows=1, cols=1)
+        table.cell(0, 0).text = "x" * 100
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 40)
+        result = d.extract(buffer.getvalue(), "docx")
+        assert result.truncated
+        assert sum(len(segment.text) for segment in result.segments) <= 40 + 10  # table markup aside
+
+        document = docx.Document()
+        run = document.add_paragraph().add_run("y" * 60)
+        run.add_break(docx.enum.text.WD_BREAK.PAGE)
+        run.add_text("after the break")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        result = d.extract(buffer.getvalue(), "docx")
+        assert result.truncated and "after the break" not in "".join(s.text for s in result.segments)
+
+    def test_open_range_past_the_end_selects_nothing_rather_than_erroring(self):
+        assert d.parse_page_ranges("1,3-", 2, "page")[0] == [1]
+        with pytest.raises(d.DocumentError, match="selects none"):
+            d.parse_page_ranges("3-", 2, "page")
+
     def test_html_cut_inside_a_comment_is_truncated(self, monkeypatch):
         monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
         html = b"<p>Short</p><!-- " + b"x" * 100 + b" --><p>Hidden after the comment</p>"

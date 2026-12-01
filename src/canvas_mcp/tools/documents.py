@@ -168,7 +168,11 @@ def _format_extraction(
     if unit and extraction.total_units is not None:
         plural = UNIT_PLURAL.get(unit, unit + "s")
         returned = format_ranges(extraction.selected) or "none"
-        lines.append(f"{plural.capitalize()}: {extraction.total_units} in file; returned {returned}")
+        count = (
+            str(extraction.total_units) if extraction.total_known
+            else f"at least {extraction.total_units} (the rest is past the extraction limit)"
+        )
+        lines.append(f"{plural.capitalize()}: {count} in file; returned {returned}")
     else:
         lines.append("Pages: none (this format has no fixed pages)")
     lines.append(f"Extraction: {_method_summary(extraction)}")

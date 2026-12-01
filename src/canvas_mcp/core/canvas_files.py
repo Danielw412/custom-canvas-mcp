@@ -317,8 +317,11 @@ class _Inflater:
         out = bytearray()
         while data:
             if self.decoder.eof:
-                if not self.gzip or not data.strip(b"\0"):
-                    return bytes(out)  # bytes after a deflate stream, or gzip zero padding
+                if not self.gzip:
+                    # One deflate stream per body: anything after it is not part of the file.
+                    raise zlib.error("data after the end of the deflate stream")
+                if not data.strip(b"\0"):
+                    return bytes(out)  # zero padding after the last gzip member
                 self.decoder = zlib.decompressobj(self.wbits)  # the next gzip member
             try:
                 out += self.decoder.decompress(data, room - len(out) + 1)

@@ -67,21 +67,26 @@ async def check(url: str, key: str, canvas: bool) -> int:
     return 0
 
 
+def _port(value: str) -> str:
+    value = value.strip()
+    return value if value.isascii() and value.isdigit() and 1 <= int(value) <= 65535 else ""
+
+
 def default_port() -> str:
-    saved = Path.home() / ".config/canvas-mcp/port"
     try:
-        stored = saved.read_text(encoding="utf-8").strip()
+        stored = (Path.home() / ".config/canvas-mcp/port").read_bytes().decode("ascii", "replace")
     except OSError:
         stored = ""
-    return os.environ.get("CANVAS_MCP_PORT") or (stored if stored.isdigit() else "") or "8800"
+    return _port(os.environ.get("CANVAS_MCP_PORT", "")) or _port(stored) or "8800"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--url", default=f"http://127.0.0.1:{default_port()}/mcp")
+    parser.add_argument("--url", help="default: http://127.0.0.1:<saved port>/mcp")
     parser.add_argument("--key-file", default=str(Path.home() / ".config/canvas-mcp/keys/clients"))
     parser.add_argument("--canvas", action="store_true", help="also make one read-only Canvas call")
     args = parser.parse_args()
+    args.url = args.url or f"http://127.0.0.1:{default_port()}/mcp"  # only read when needed
     key = Path(args.key_file).read_text(encoding="utf-8").strip()
     try:
         return asyncio.run(check(args.url, key, args.canvas))

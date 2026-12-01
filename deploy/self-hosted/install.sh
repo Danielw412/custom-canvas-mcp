@@ -23,15 +23,23 @@ REPO="$(cd "$HERE/../.." && pwd)"
 CONFIG="$HOME/.config/canvas-mcp"
 KEYS="$CONFIG/keys"
 UNITS="$HOME/.config/systemd/user"
-# The port is remembered, so a plain rerun never moves the service back to 8800;
-# an install from before the port file existed is read from its unit.
-saved_port="$(cat "$CONFIG/port" 2>/dev/null || true)"
+# 1-65535, ASCII digits only (no locale-dependent ranges).
+valid_port() {
+  case "$1" in '' | *[!0123456789]*) return 1 ;; esac
+  ((${#1} <= 5 && 10#$1 >= 1 && 10#$1 <= 65535))
+}
+# The port is remembered, so a plain rerun never moves the service back to 8800.
+# A missing or unreadable record falls back to the installed unit's port.
+saved_port="$(head -c 16 "$CONFIG/port" 2>/dev/null | tr -d '\n' || true)"
+valid_port "$saved_port" || saved_port=""
 if [[ -z "$saved_port" && -f "$UNITS/canvas-mcp.service" ]]; then
   saved_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$UNITS/canvas-mcp.service" | head -n 1)"
+  valid_port "$saved_port" || saved_port=""
 fi
-[[ "$saved_port" =~ ^[0-9]+$ ]] || saved_port=""  # an unreadable record is ignored
 PORT="${CANVAS_MCP_PORT:-${saved_port:-8800}}"
-[[ "$PORT" =~ ^[0-9]+$ ]] || { echo "CANVAS_MCP_PORT must be a number" >&2; exit 2; }
+valid_port "$PORT" || { echo "CANVAS_MCP_PORT must be a port number (1-65535)" >&2; exit 2; }
+PORT=$((10#$PORT))
+[[ -z "$saved_port" ]] || saved_port=$((10#$saved_port))
 TUNNEL_CLIENT="${TUNNEL_CLIENT:-/usr/local/bin/tunnel-client}"
 TUNNEL_ENV_FILE="$CONFIG/tunnel.env"
 TUNNEL_PROFILE_DIR="$HOME/.config/tunnel-client"
@@ -74,6 +82,9 @@ require_private() {
 import_secret_file() {
   local src dest="$2" tmp
   src="$(realpath -e -- "$1" 2>/dev/null)" || { echo "!! $1 not found" >&2; exit 1; }
+  # The installed copy must be a regular file: a symlink would keep the
+  # service reading the original, outside this directory.
+  [[ -L "$dest" ]] && rm -f -- "$dest"
   if [[ "$src" == "$(realpath -m -- "$dest")" ]]; then
     require_private "$src"
     return
@@ -87,13 +98,14 @@ import_secret_file() {
   mv -f "$tmp" "$dest"
 }
 
-# Retry a probe until it succeeds or a wall-clock deadline passes (each try <= 10 s).
+# Retry a probe until it succeeds or a wall-clock deadline passes; no try runs
+# past the deadline (each is also capped at 10 s).
 wait_until() {
-  local deadline=$((SECONDS + $1))
+  local deadline=$((SECONDS + $1)) left
   shift
-  while ((SECONDS < deadline)); do
-    timeout 10 "$@" >/dev/null 2>&1 && return 0
-    sleep 1
+  while (((left = deadline - SECONDS) > 0)); do
+    timeout "$((left < 10 ? left : 10))" "$@" >/dev/null 2>&1 && return 0
+    sleep "$((left < 2 ? left : 1))"
   done
   return 1
 }
@@ -222,6 +234,8 @@ fi
 # reads only that copy. Older installs saved a path to the file instead.
 if [[ -n "$tunnel_env" ]]; then
   import_secret_file "$tunnel_env" "$TUNNEL_ENV_FILE"
+elif [[ -L "$TUNNEL_ENV_FILE" ]]; then
+  import_secret_file "$TUNNEL_ENV_FILE" "$TUNNEL_ENV_FILE"
 elif [[ ! -s "$TUNNEL_ENV_FILE" && -s "$CONFIG/tunnel-env-path" ]]; then
   import_secret_file "$(cat "$CONFIG/tunnel-env-path")" "$TUNNEL_ENV_FILE"
 fi
