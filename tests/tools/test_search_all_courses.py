@@ -434,6 +434,30 @@ class TestReviewRegressions:
         text = await search(query="goggles", search_file_contents=False)
         assert "page_url=safety-rules" in text
 
+    async def test_an_earlier_slow_module_does_not_hold_back_later_inline_pages(self, canvas, search, monkeypatch):
+        class QuickDeadline(search_module._Deadline):
+            def __init__(self, seconds: float) -> None:
+                super().__init__(1.0)
+
+        canvas.routes["/courses/1/modules"].insert(0, {"id": 69, "name": "Week 0"})  # items left out
+        real = search_module._read_list
+
+        async def slow_items(endpoint, params, deadline, **kwargs):
+            if endpoint == "/courses/1/modules/69/items":
+                await asyncio.sleep(30)
+            return await real(endpoint, params, deadline, **kwargs)
+
+        monkeypatch.setattr(search_module, "_Deadline", QuickDeadline)
+        monkeypatch.setattr(search_module, "_read_list", slow_items)
+        text = await search(query="goggles", search_file_contents=False)
+        assert "page_url=safety-rules" in text
+
+    async def test_a_malformed_page_record_is_a_reported_failure(self, canvas, search, recwarn):
+        canvas.routes["/courses/1/pages/safety-rules"] = {"url": "safety-rules", "title": "Safety", "body": 42}
+        text = await search(query="goggles", search_file_contents=False)
+        assert "Some pages linked from modules could not be read (request failed): CHEM 101" in text
+        assert not [w for w in recwarn if "never retrieved" in str(w.message)]
+
     async def test_a_failed_page_is_reported_even_when_a_sibling_stalls(self, canvas, search, monkeypatch):
         class QuickDeadline(search_module._Deadline):
             def __init__(self, seconds: float) -> None:

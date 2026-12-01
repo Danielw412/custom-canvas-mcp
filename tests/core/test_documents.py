@@ -520,6 +520,35 @@ class TestTruncationIsExplicit:
         result = d.extract(buffer.getvalue(), "docx", pages="2")
         assert result.selected == [2] and result.truncated
 
+    def test_docx_line_breaks_and_separators_count_toward_the_cap(self, monkeypatch):
+        import docx
+
+        document = docx.Document()
+        for letter in "ABC":
+            document.add_heading(letter, level=1)
+        buffer = io.BytesIO()
+        document.save(buffer)
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 10)
+        result = d.extract(buffer.getvalue(), "docx")
+        assert result.truncated
+        assert len(result.segments[0].text) <= 10
+
+    def test_huge_page_numbers_after_a_cut_never_invent_a_page_count(self, monkeypatch):
+        monkeypatch.setattr(d, "MAX_EXTRACTED_CHARS", 12)
+        data = self._three_page_docx()
+        with pytest.raises(d.DocumentError, match="page 100003 was not read") as error:
+            d.extract(data, "docx", pages="100003-")
+        assert "100002" not in str(error.value)
+        mixed = d.extract(data, "docx", pages="1,100003-")
+        assert mixed.selected == [1] and mixed.truncated
+
+    def test_range_parts_validates_without_a_document_size(self):
+        assert d.range_parts("1-3, 5,8-") == [(1, 3), (5, 5), (8, None)]
+        assert d.range_parts("-2") == [(1, 2)]
+        for bad in ("0", "3-1", "x", "1--2"):
+            with pytest.raises(d.DocumentError):
+                d.range_parts(bad)
+
     def test_open_range_past_the_end_selects_nothing_rather_than_erroring(self):
         assert d.parse_page_ranges("1,3-", 2, "page")[0] == [1]
         with pytest.raises(d.DocumentError, match="selects none"):

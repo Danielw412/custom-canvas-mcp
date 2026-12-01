@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -64,7 +65,8 @@ def test_units_hold_no_secrets():
 
 def _installer_functions(*names: str) -> str:
     script = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    return "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}$", script, re.M | re.S).group(0) for name in names)
+    pattern = r"^{}\(\) \{{(?: [^\n]*\}}$|\n.*?^\}}$)"  # one-line or multi-line function
+    return "\n".join(re.search(pattern.format(name), script, re.M | re.S).group(0) for name in names)
 
 
 def _bash(functions: str, command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -89,10 +91,18 @@ def test_tunnel_env_is_copied_privately_and_refused_when_readable(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["copy.env", "tunnel.env"]  # no temp file left
 
 
+WAIT = ("now_ms", "as_seconds", "wait_until")
+
+
+def _timed(functions: str, command: str, cwd: Path) -> tuple[int, float]:
+    started = time.monotonic()
+    result = _bash(functions, command, cwd)
+    return result.returncode, time.monotonic() - started
+
+
 def test_readiness_waits_by_wall_clock(tmp_path):
-    functions = _installer_functions("wait_until")
-    result = _bash(functions, "start=$SECONDS; wait_until 2 false && exit 9; echo $((SECONDS - start))", tmp_path)
-    assert result.returncode == 0 and int(result.stdout.strip()) <= 4
+    code, took = _timed(_installer_functions(*WAIT), "wait_until 2 false", tmp_path)
+    assert code == 1 and 1.9 <= took <= 2.6
 
 
 def test_old_unit_port_is_recovered_on_upgrade(tmp_path):
@@ -140,10 +150,11 @@ def test_saved_port_or_the_units_port(tmp_path, record, expected):
 
 
 def test_no_readiness_probe_runs_past_the_deadline(tmp_path):
-    functions = _installer_functions("wait_until")
-    result = _bash(functions, 'start=$SECONDS; wait_until 2 bash -c "sleep 4; exit 0" && exit 9; '
-                              "echo $((SECONDS - start))", tmp_path)
-    assert result.returncode == 0 and int(result.stdout.strip()) <= 3
+    # A probe that would succeed after the deadline is stopped at it, not accepted.
+    code, took = _timed(_installer_functions(*WAIT), 'wait_until 2 bash -c "sleep 3; exit 0"', tmp_path)
+    assert code == 1 and took <= 2.6
+    code, took = _timed(_installer_functions(*WAIT), 'wait_until 2 bash -c "sleep 0.3; exit 0"', tmp_path)
+    assert code == 0 and took <= 1.5
 
 
 def test_a_symlinked_tunnel_env_becomes_a_private_copy(tmp_path):
@@ -164,6 +175,28 @@ def test_check_port_default_ignores_bad_records(tmp_path, monkeypatch):
     monkeypatch.setattr(check.Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.delenv("CANVAS_MCP_PORT", raising=False)
     (tmp_path / ".config/canvas-mcp").mkdir(parents=True)
-    for record, expected in ((b"8801\n", "8801"), (b"\xff\xfe", "8800"), (b"999999", "8800"), (b"0", "8800")):
+    for record, expected in ((b"8801\n", "8801"), (b"\xff\xfe", "8800"), (b"999999", "8800"), (b"0", "8800"),
+                             (b"8801\n\n", "8800"), (b"9" * 4301, "8800")):
         (tmp_path / ".config/canvas-mcp/port").write_bytes(record)
         assert check.default_port() == expected
+    # Like install.sh, an unusable record falls back to the installed unit's port.
+    (tmp_path / ".config/systemd/user").mkdir(parents=True)
+    unit = (DEPLOY / "canvas-mcp.service").read_text(encoding="utf-8").replace("@PORT@", "8802")
+    (tmp_path / ".config/systemd/user/canvas-mcp.service").write_text(unit, encoding="utf-8")
+    assert check.default_port() == "8802"
+
+
+def test_a_rejected_replacement_keeps_the_working_tunnel_env(tmp_path):
+    functions = _installer_functions("require_private", "import_secret_file")
+    working = tmp_path / "working.env"
+    working.write_text("CONTROL_PLANE_API_KEY=old\n", encoding="utf-8")
+    working.chmod(0o600)
+    installed = tmp_path / "tunnel.env"
+    installed.symlink_to(working)
+    readable = tmp_path / "new.env"
+    readable.write_text("CONTROL_PLANE_API_KEY=new\n", encoding="utf-8")
+    readable.chmod(0o644)
+    result = _bash(functions, f"import_secret_file '{readable}' '{installed}'", tmp_path)
+    assert result.returncode == 1 and "readable by other users" in result.stderr
+    assert installed.is_symlink() and installed.read_text(encoding="utf-8") == "CONTROL_PLANE_API_KEY=old\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.env", "tunnel.env", "working.env"]

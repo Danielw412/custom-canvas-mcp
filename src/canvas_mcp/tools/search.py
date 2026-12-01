@@ -147,6 +147,19 @@ def _short_reason(error: str) -> str:
     return "request failed"
 
 
+async def _gather_all(tasks: list[asyncio.Future[Any]]) -> list[Any]:
+    """``gather`` where no task outlives the call: on any exit (an error, the
+    time limit) unfinished tasks are cancelled and every result is retrieved."""
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def _unfinished(requested: set[str], done: set[str]) -> str:
     """Name what a course cut short by the time limit did not finish reading."""
     parts = sorted((requested - {"files"}) - done)
@@ -325,52 +338,67 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
             if isinstance(record, dict) and record.get("url"):
                 emit(page_item(record))
 
+    def module_entries(module_id: str, module_name: str, module_items: list[Any]) -> None:
+        for entry in module_items:
+            if not isinstance(entry, dict) or entry.get("id") is None:
+                continue
+            entry_type = str(entry.get("type") or "")
+            key = f"module_item:{course_id}:{entry['id']}"
+            title = str(entry.get("title") or "Untitled item")
+            if entry_type == "File" and entry.get("content_id") is not None:
+                file_refs.setdefault(str(entry["content_id"]), {
+                    "course_id": course_id, "source": f"module {module_name}", "item_key": key, "name": title,
+                })
+            if entry_type == "Page" and entry.get("page_url"):
+                module_pages.setdefault(str(entry["page_url"]), module_name)
+                page_found.set()
+            ids = {"module_id": module_id, "module_item_id": str(entry["id"])}
+            if entry.get("content_id") is not None:
+                ids["content_id"] = str(entry["content_id"])
+            if entry.get("page_url"):
+                ids["page_url"] = str(entry["page_url"])
+            emit(Item(
+                type="module item", course_id=course_id, title=title,
+                body=f"{entry_type} in module {module_name}".strip(),
+                url=str(entry.get("html_url") or entry.get("external_url") or _web_url(f"/courses/{course_id}/modules/items/{entry['id']}")),
+                ids=ids, location=f"{entry_type} in {module_name}", key=key,
+            ))
+
     async def modules() -> None:
         records = await _read_list(f"/courses/{course_id}/modules", {"per_page": 100, "include[]": ["items"]}, deadline)
         if isinstance(records, str):
             done.add("modules")
             return note("Modules", records)
+        separate: list[tuple[str, str]] = []
         for module in records:
             if not isinstance(module, dict) or module.get("id") is None:
                 continue
             module_id = str(module["id"])
             module_name = str(module.get("name") or f"Module {module_id}")
-            module_items = module.get("items")
-            if module_items is None:
-                # Canvas leaves items out of large modules; read them separately.
-                fetched = await _read_list(f"/courses/{course_id}/modules/{module_id}/items", {"per_page": 100}, deadline)
-                module_items = fetched if isinstance(fetched, list) else []
-                if isinstance(fetched, str):
-                    note("Items of some modules", fetched)
             emit(Item(
                 type="module", course_id=course_id, title=module_name, body="",
                 url=_web_url(f"/courses/{course_id}/modules/{module_id}"), ids={"module_id": module_id},
                 date=module.get("unlock_at"), date_label="Unlocks", key=f"module:{course_id}:{module_id}",
             ))
-            for entry in module_items:
-                if not isinstance(entry, dict) or entry.get("id") is None:
-                    continue
-                entry_type = str(entry.get("type") or "")
-                key = f"module_item:{course_id}:{entry['id']}"
-                title = str(entry.get("title") or "Untitled item")
-                if entry_type == "File" and entry.get("content_id") is not None:
-                    file_refs.setdefault(str(entry["content_id"]), {
-                        "course_id": course_id, "source": f"module {module_name}", "item_key": key, "name": title,
-                    })
-                if entry_type == "Page" and entry.get("page_url"):
-                    module_pages.setdefault(str(entry["page_url"]), module_name)
-                    page_found.set()
-                ids = {"module_id": module_id, "module_item_id": str(entry["id"])}
-                if entry.get("content_id") is not None:
-                    ids["content_id"] = str(entry["content_id"])
-                if entry.get("page_url"):
-                    ids["page_url"] = str(entry["page_url"])
-                emit(Item(
-                    type="module item", course_id=course_id, title=title,
-                    body=f"{entry_type} in module {module_name}".strip(),
-                    url=str(entry.get("html_url") or entry.get("external_url") or _web_url(f"/courses/{course_id}/modules/items/{entry['id']}")),
-                    ids=ids, location=f"{entry_type} in {module_name}", key=key,
-                ))
+            module_items = module.get("items")
+            if module_items is None:
+                separate.append((module_id, module_name))  # Canvas leaves items out of large modules
+            elif isinstance(module_items, list):
+                module_entries(module_id, module_name, module_items)
+        # Every inline item (and page link) is recorded before any separate
+        # read starts; those run a few at a time, so one slow module holds
+        # back nothing already known.
+        limit = asyncio.Semaphore(3)
+
+        async def separate_items(module_id: str, module_name: str) -> None:
+            async with limit:
+                fetched = await _read_list(f"/courses/{course_id}/modules/{module_id}/items", {"per_page": 100}, deadline)
+            if isinstance(fetched, str):
+                note("Items of some modules", fetched)
+            else:
+                module_entries(module_id, module_name, fetched)
+
+        await _gather_all([asyncio.ensure_future(separate_items(*module)) for module in separate])
         done.add("modules")
 
     async def topics(announcements: bool) -> None:
@@ -450,8 +478,13 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
         async def fallback_page(slug: str) -> bool:
             result = await _read_page(course_id, slug, deadline)
             if isinstance(result, dict) and result.get("url"):
-                emit(page_item(result, via=f"linked from module {module_pages[slug]}"))
-                return True
+                try:
+                    item = page_item(result, via=f"linked from module {module_pages[slug]}")
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    result = "unexpected response from Canvas"  # a malformed page record
+                else:
+                    emit(item)
+                    return True
             # Recorded on arrival, so a stalled sibling cannot hide it.
             error = result if isinstance(result, str) else "unexpected response from Canvas"
             coverage.problem(f"Some pages linked from modules could not be read ({_short_reason(error)})", code)
@@ -475,13 +508,13 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
                     waiter.cancel()
                 page_found.clear()
             start_new_reads()
-            pages_read = sum(await asyncio.gather(*reads))
+            pages_read = sum(await _gather_all(reads))
         finally:
-            unfinished = [read for read in reads if not read.done()]
-            for read in unfinished:
-                read.cancel()
-            if unfinished:
-                await asyncio.gather(*unfinished, return_exceptions=True)
+            for read in reads:
+                if not read.done():
+                    read.cancel()
+            if reads:
+                await asyncio.gather(*reads, return_exceptions=True)
         done.add("pages")
         if not started:
             if "pages" in types:
@@ -521,15 +554,8 @@ async def _course_items(course: dict[str, Any], types: set[str], deadline: _Dead
         jobs.append(asyncio.ensure_future(topics(False)))
     if "files" in read:
         jobs.append(asyncio.ensure_future(files_list()))
-    try:
-        await asyncio.gather(*jobs)
-    finally:
-        # On a failure or the time limit, no category read outlives the course.
-        unfinished = [job for job in jobs if not job.done()]
-        for job in unfinished:
-            job.cancel()
-        if unfinished:
-            await asyncio.gather(*unfinished, return_exceptions=True)
+    # On a failure or the time limit, no category read outlives the course.
+    await _gather_all(jobs)
 
 
 # ---------------------------------------------------------------------------

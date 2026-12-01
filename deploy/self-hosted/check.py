@@ -67,17 +67,32 @@ async def check(url: str, key: str, canvas: bool) -> int:
     return 0
 
 
-def _port(value: str) -> str:
-    value = value.strip()
-    return value if value.isascii() and value.isdigit() and 1 <= int(value) <= 65535 else ""
+def _port(data: bytes, pattern: bytes = rb"([0-9]{1,5})\n?") -> str:
+    """A port from exactly ``pattern`` (default: install.sh's record format), else ""."""
+    match = re.fullmatch(pattern, data[:64])
+    return str(int(match.group(1))) if match and 1 <= int(match.group(1)) <= 65535 else ""
+
+
+def _read(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4096)
+    except OSError:
+        return b""
 
 
 def default_port() -> str:
-    try:
-        stored = (Path.home() / ".config/canvas-mcp/port").read_bytes().decode("ascii", "replace")
-    except OSError:
-        stored = ""
-    return _port(os.environ.get("CANVAS_MCP_PORT", "")) or _port(stored) or "8800"
+    """$CANVAS_MCP_PORT, else the port install.sh saved, else the unit's, else 8800
+    (the same order and validation as install.sh)."""
+    env = os.environ.get("CANVAS_MCP_PORT", "").encode("ascii", "replace")
+    unit = _read(Path.home() / ".config/systemd/user/canvas-mcp.service")
+    unit_port = re.search(rb"--port ([0-9]{1,5})\b", unit)
+    return (
+        _port(env, rb"([0-9]{1,5})")
+        or _port(_read(Path.home() / ".config/canvas-mcp/port"))
+        or (_port(unit_port.group(1), rb"([0-9]{1,5})") if unit_port else "")
+        or "8800"
+    )
 
 
 def main() -> int:

@@ -88,10 +88,7 @@ require_private() {
 import_secret_file() {
   local src dest="$2" tmp
   src="$(realpath -e -- "$1" 2>/dev/null)" || { echo "!! $1 not found" >&2; exit 1; }
-  # The installed copy must be a regular file: a symlink would keep the
-  # service reading the original, outside this directory.
-  [[ -L "$dest" ]] && rm -f -- "$dest"
-  if [[ "$src" == "$(realpath -m -- "$dest")" ]]; then
+  if [[ ! -L "$dest" && "$src" == "$(realpath -m -- "$dest")" ]]; then
     require_private "$src"
     return
   fi
@@ -101,19 +98,32 @@ import_secret_file() {
   cat <&3 >"$tmp"
   exec 3<&-
   chmod 600 "$tmp"
-  mv -f "$tmp" "$dest"
+  # Only now is the old file (or a symlink, which would keep the service
+  # reading outside this directory) replaced, in one rename.
+  mv -fT -- "$tmp" "$dest"
 }
 
-# Retry a probe until it succeeds or a wall-clock deadline passes; no try runs
-# past the deadline (each is also capped at 10 s).
+# Milliseconds since the epoch (bash 5 EPOCHREALTIME; any decimal separator).
+now_ms() {
+  local t="${EPOCHREALTIME/[.,]/}"
+  echo $((10#$t / 1000))
+}
+# "1.234" for 1234 ms, for timeout(1) and sleep(1).
+as_seconds() { printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)); }
+
+# Retry a probe until it succeeds or a wall-clock deadline passes. No probe or
+# pause runs past the deadline (a probe is also capped at 10 s).
 wait_until() {
-  local deadline=$((SECONDS + $1)) left
+  local deadline=$(($(now_ms) + $1 * 1000)) left
   shift
-  while (((left = deadline - SECONDS) > 0)); do
-    timeout "$((left < 10 ? left : 10))" "$@" >/dev/null 2>&1 && return 0
-    sleep "$((left < 2 ? left : 1))"
+  while :; do
+    left=$((deadline - $(now_ms)))
+    ((left > 0)) || return 1
+    timeout "$(as_seconds $((left < 10000 ? left : 10000)))" "$@" >/dev/null 2>&1 && return 0
+    left=$((deadline - $(now_ms)))
+    ((left > 0)) || return 1
+    sleep "$(as_seconds $((left < 1000 ? left : 1000)))"
   done
-  return 1
 }
 
 # True once no tailnet route is left on port $1.

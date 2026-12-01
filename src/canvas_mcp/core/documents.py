@@ -233,6 +233,36 @@ def detect_kind(data: bytes, content_type: str | None, filename: str | None) -> 
 _RANGE_PART = re.compile(r"^\s*(\d*)\s*(?:(-)\s*(\d*))?\s*$")
 
 
+def range_parts(spec: str, unit: str = "page") -> list[tuple[int, int | None]]:
+    """Validate a selection like ``"1-3,5,8-"`` into ``(start, end)`` pairs.
+
+    ``end`` is None for an open range ("8-"). Raises DocumentError for
+    malformed input. No document size is involved.
+    """
+    text = spec.strip()
+    if len(text) > MAX_PAGE_SPEC_LENGTH:
+        raise DocumentError(f"The {unit} selection is too long.")
+    parts: list[tuple[int, int | None]] = []
+    for part in text.split(","):
+        if not part.strip():
+            continue
+        match = _RANGE_PART.match(part)
+        if not match or (not match.group(1) and not match.group(2)):
+            raise DocumentError(
+                f"Invalid {unit} selection {part.strip()!r}. Use forms like "
+                f"'3', '1-5', '2,4,7-9' or '10-' (to the end)."
+            )
+        start_text, dash, end_text = match.groups()
+        start = int(start_text) if start_text else 1
+        end: int | None = start if not dash else (int(end_text) if end_text else None)
+        if start < 1 or (end is not None and end < start):
+            raise DocumentError(
+                f"Invalid {unit} range {part.strip()!r}: {unit}s are numbered from 1."
+            )
+        parts.append((start, end))
+    return parts
+
+
 def parse_page_ranges(spec: str | None, total: int, unit: str = "page") -> tuple[list[int], list[str]]:
     """Parse a 1-based selection like ``"1-3,5,8-"`` against ``total`` units.
 
@@ -246,35 +276,15 @@ def parse_page_ranges(spec: str | None, total: int, unit: str = "page") -> tuple
     if spec is None or not str(spec).strip() or str(spec).strip().lower() == "all":
         return list(range(1, total + 1)), []
     text = str(spec).strip()
-    if len(text) > MAX_PAGE_SPEC_LENGTH:
-        raise DocumentError(f"The {unit} selection is too long.")
-
     chosen: set[int] = set()
     beyond = False
-    for part in text.split(","):
-        if not part.strip():
-            continue
-        match = _RANGE_PART.match(part)
-        if not match or (not match.group(1) and not match.group(2)):
-            raise DocumentError(
-                f"Invalid {unit} selection {part.strip()!r}. Use forms like "
-                f"'3', '1-5', '2,4,7-9' or '10-' (to the end)."
-            )
-        start_text, dash, end_text = match.groups()
-        if not dash:
-            start = end = int(start_text)
-        else:
-            start = int(start_text) if start_text else 1
-            end = int(end_text) if end_text else max(total, start)
-        if start < 1 or end < start:
-            raise DocumentError(
-                f"Invalid {unit} range {part.strip()!r}: {unit}s are numbered from 1."
-            )
-        if end > total:
+    for start, end in range_parts(text, unit):
+        last = max(total, start) if end is None else end  # "N-" runs to the end
+        if last > total:
             beyond = True
-            end = total
-        if start <= end:
-            chosen.update(range(start, end + 1))
+            last = total
+        if start <= last:
+            chosen.update(range(start, last + 1))
 
     if not chosen:
         raise DocumentError(
@@ -701,14 +711,19 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         return any(line.strip() for line in pages_text[-1])
 
     def add(text: str) -> bool:
-        """Append within the extraction budget; returns False once text was cut."""
+        """Append one line within the extraction budget (its newline counts too);
+        returns False once anything was cut."""
         nonlocal produced, cut
-        room = MAX_EXTRACTED_CHARS - produced
+        room = MAX_EXTRACTED_CHARS - produced - 1
+        if not text and room < 0:
+            return not cut  # a blank separator that does not fit loses nothing
         if len(text) > room:
             cut = True
-            text = text[: max(0, room)]
+            if room <= 0:
+                return False
+            text = text[:room]
         pages_text[-1].append(text)
-        produced += len(text)
+        produced += len(text) + 1
         return not cut
 
     for block in _docx_blocks(document.element.body):
@@ -719,7 +734,7 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
             for table_line in _docx_table_lines(block):
                 if not add(table_line):
                     break
-            pages_text[-1].append("")
+            add("")
             continue
         prefix = _docx_paragraph_prefix(block, style_names)
         fragments = _docx_runs(block)
@@ -742,10 +757,8 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
                 continue
             line.append(fragment)
         full = "".join(line).strip()
-        if full:
-            add(prefix + full)
-            if prefix.startswith("#"):
-                pages_text[-1].append("")
+        if full and add(prefix + full) and prefix.startswith("#"):
+            add("")
 
     by_page = bool(pages) and str(pages).strip().lower() not in ("", "all", "1")
     if breaks == 0:
@@ -777,13 +790,15 @@ def _extract_docx(data: bytes, pages: str | None) -> Extraction:
         if not pages or str(pages).strip().lower() == "all":
             selected, reaches_cut = list(range(1, total + 1)), True
         else:
-            wanted, _ = parse_page_ranges(pages, total + 100_000, "page")
-            selected = [n for n in wanted if n <= total]
-            reaches_cut = wanted[-1] >= total
+            parts = range_parts(str(pages), "page")
+            selected = sorted({
+                n for start, end in parts for n in range(start, min(total if end is None else end, total) + 1)
+            })
+            reaches_cut = any(end is None or end >= total for _start, end in parts)
             if not selected:
                 raise DocumentError(
                     f"Only pages 1-{total} of this Word document fit within the server's "
-                    f"extraction limit; page {wanted[0]} was not read."
+                    f"extraction limit; page {min(start for start, _end in parts)} was not read."
                 )
         notes: list[str] = []
     else:
