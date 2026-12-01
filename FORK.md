@@ -468,7 +468,7 @@ To finish ChatGPT: in ChatGPT (developer mode) add a custom connector of type
 
 Run on this machine (Linux, Python 3.13 venv from `uv.lock`), 2026-12-01.
 
-**Automated (repository suite).** `pytest tests/`: 4889 passed, 30 skipped, 0 failed (about 10 min). Baseline
+**Automated (repository suite).** `pytest tests/`: 4917 passed, 30 skipped, 0 failed (about 9 min). Baseline
 before any change: 4634 passed, 30 skipped. `ruff check src tests`: clean.
 `mypy src`: clean (70 files). `scripts/sync_site_facts.py --check`: current.
 
