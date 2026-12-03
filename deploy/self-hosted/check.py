@@ -51,7 +51,10 @@ async def check(url: str, key: str, canvas: bool) -> int:
         print(f"     server={server} protocol={client.protocol_version} "
               f"tools={len(tools)} resource_templates={len(templates)} "
               f"({time.monotonic() - started:.1f}s)")
-        wanted = {"extract_file_text", "render_pdf_pages", "search_all_courses", "get_assignment_context"}
+        wanted = {
+            "extract_file_text", "render_pdf_pages", "search_all_courses",
+            "get_assignment_context", "read_google_embed",
+        }
         missing = wanted - names
         if missing:
             print(f"FAIL new tools missing: {sorted(missing)}")

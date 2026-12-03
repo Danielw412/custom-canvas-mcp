@@ -4671,6 +4671,46 @@
       "notes": "Read-only. Parsing runs in isolated worker processes with time and memory limits. OCR needs tesseract or the canvas-mcp[ocr] extra. Never cut silently: truncation states the next pages/offset. Declares anthropic/maxResultSizeChars=500000."
     },
     {
+      "name": "read_google_embed",
+      "category": "shared",
+      "description": "Read the text of a Google Slides deck or Google Doc that a Canvas page embeds after \"Publish to the web\" (per-slide text, links and image alt text)",
+      "parameters": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "description": "The iframe src or link, e.g. https://docs.google.com/presentation/d/e/2PACX-.../pubembed?start=false"
+        },
+        {
+          "name": "slides",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "description": "Slides to read, 1-based: \"1\", \"1-5\", \"2,4,7-9\", \"10-\". Default: all. Decks used as daily agendas usually put the newest day first."
+        },
+        {
+          "name": "max_chars",
+          "type": "integer",
+          "required": false,
+          "default": 20000,
+          "description": "Characters to return (default 20000, max 200000)."
+        },
+        {
+          "name": "offset",
+          "type": "integer",
+          "required": false,
+          "default": 0,
+          "description": "Character offset to continue a truncated read (default 0)."
+        }
+      ],
+      "returns": "File kind and title, public link, slide count and slides returned, character window, continuation arguments, and the fenced text (\"--- Slide N ---\" sections with links and image alt text)",
+      "examples": [
+        "What does today's slide on the AP Psychology agenda say?",
+        "Read slides 1-3 of the embedded agenda deck"
+      ],
+      "notes": "Read-only. Contacts only docs.google.com, with no credentials and no redirects followed; the fetch URL is rebuilt from the validated publish ID (/d/e/2PACX-...). Body capped at 30 MB, cached for CACHE_TTL. A direct Google file link (/d/<fileId>/edit) is not fetched: the error names the file ID and the Google Workspace MCP tool that can read it. get_page_content, get_page_details and get_front_page add a server note when a page embeds one. Declares anthropic/maxResultSizeChars=500000."
+    },
+    {
       "name": "render_pdf_pages",
       "category": "shared",
       "description": "Render pages of a Canvas PDF (or an image file) as native MCP image content for multimodal inspection",

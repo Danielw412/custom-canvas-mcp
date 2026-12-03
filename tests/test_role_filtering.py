@@ -276,11 +276,11 @@ class TestRoleFiltering:
 
     @pytest.mark.asyncio
     async def test_student_tool_count(self):
-        """Student role should have 55 tools (no write tools enabled)."""
+        """Student role should have 56 tools (no write tools enabled)."""
         mcp = FastMCP(name="test-student")
         register_all_tools(mcp, role="student")
         tools = await _get_tool_names(mcp)
-        assert len(tools) == 55, f"Expected 55 student tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 56, f"Expected 56 student tools, got {len(tools)}: {sorted(tools)}"
 
     @pytest.mark.asyncio
     async def test_educator_tool_count(self):

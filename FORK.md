@@ -93,6 +93,32 @@ Design properties shared by all four:
   backoff inside the search deadline; at most 40 attachments opened per search;
   partial results after 120 s with the gaps listed.
 
+### Embedded Google Slides and Docs (`read_google_embed`, added 2026-12-03)
+
+Teachers embed Google Slides decks (daily agendas, notes) and Google Docs in
+Canvas pages as iframes after **Publish to the web**. Canvas stores only the
+iframe, so the page tools showed its URL and none of its content. A Google
+Workspace MCP server cannot help: the published link carries a publish ID
+(`/d/e/2PACX-...`), not the Drive file ID, and Google does not reveal the file
+ID on the published page.
+
+`read_google_embed(url, slides=None, max_chars=20000, offset=0)` reads the
+published page itself (public, no sign-in): each slide's text boxes, links
+(Google's redirect wrappers removed) and image alt text as `--- Slide N ---`
+sections, or a Doc's text and links. `get_page_content`, `get_page_details`
+and `get_front_page` add a server note, outside the untrusted fence, when a
+page embeds one. For a direct Google file link (`/d/<fileId>/edit`) the tool
+fetches nothing and names the file ID and the Google Workspace MCP tool that
+can read it.
+
+This is a deliberate, narrow exception to "no URL access": only
+`https://docs.google.com` is contacted, at a URL rebuilt from the validated
+publish ID; no Canvas token, cookies or redirects; 30 MB cap; time limit;
+linear-time parsing off the event loop; results cached per caller for
+`CACHE_TTL` and fenced as untrusted content. Code: `core/google_embeds.py`,
+`tools/google_embeds.py`; tests: `tests/tools/test_google_embeds.py`. Tool
+counts: student 55 → 56, educator 100 → 101, all 119 → 120 (manifest 132 → 133).
+
 ## Tool schemas
 
 Input schemas exactly as served (`tools/list`), generated from the live registry.
@@ -468,9 +494,9 @@ To finish ChatGPT: in ChatGPT (developer mode) add a custom connector of type
 
 Run on this machine (Linux, Python 3.13 venv from `uv.lock`), 2026-12-01.
 
-**Automated (repository suite).** `pytest tests/`: 4917 passed, 30 skipped, 0 failed (about 9 min). Baseline
-before any change: 4634 passed, 30 skipped. `ruff check src tests`: clean.
-`mypy src`: clean (70 files). `scripts/sync_site_facts.py --check`: current.
+**Automated (repository suite).** `pytest tests/`: 4978 passed, 30 skipped, 0 failed (about 9 min; 61 of them for `read_google_embed`). Baseline
+before any change: 4634 passed, 30 skipped. `ruff check src tests`: clean. `read_google_embed` was also run against a live published deck (69 slides).
+`mypy src`: clean (72 files). `scripts/sync_site_facts.py --check`: current.
 
 265 new tests:
 
@@ -537,6 +563,10 @@ isolation (see Known limitations).
   workers, but a compromised parser could still read files the service user
   can read (including the 0600 token file). Stronger isolation needs a separate
   UID or container.
+- **Embedded Google content depends on Google's published-page format.** If
+  Google changes it, `read_google_embed` reports that no slides were found
+  rather than returning partial text. Text drawn inside slide images is not
+  read, and published Google Sheets are not supported.
 - **Attachment search is text-layer only** (no OCR, for cost); scanned files are
   counted under Coverage and can be read with `extract_file_text`. At most 40
   attachments are opened per search (name matches and files linked from matching
