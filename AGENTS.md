@@ -32,9 +32,9 @@ Reduce tool overhead by setting a role-based profile. Only tools relevant to the
 
 ```
 # In .env:
-CANVAS_ROLE=student    # 55 tools by default (student + shared), 66 with every student write tool enabled
-CANVAS_ROLE=educator   # 100 tools by default, 102 with every gated tool enabled
-CANVAS_ROLE=all        # Default profile; 115 tools by default, 128 with all feature-gated tools enabled
+CANVAS_ROLE=student    # 56 tools by default (student + shared), 67 with every student write tool enabled
+CANVAS_ROLE=educator   # 101 tools by default, 103 with every gated tool enabled
+CANVAS_ROLE=all        # Default profile; 120 tools by default, 133 with all feature-gated tools enabled
 ```
 
 Or via CLI flag: `canvas-mcp-server --role student` (CLI flag takes precedence over env var).
@@ -216,6 +216,7 @@ Content access tools available to all authenticated users.
 | `search_all_courses` | One query across all your courses: assignments, pages (also those reachable only via modules), modules, announcements, syllabi and attachment contents. Ranked results with excerpts, links and IDs; a Coverage section lists what could not be searched |
 | `extract_file_text` | Text of a Canvas file by ID (PDF, DOCX, PPTX, XLSX, TXT/CSV, HTML, images) with page/slide/sheet markers, OCR for scans, `pages` ranges and `offset`/`max_chars` windows |
 | `render_pdf_pages` | PDF pages (or an image file) as native MCP image content, for looking at worksheets, diagrams, equations and scans; `pages`, `dpi` |
+| `read_google_embed` | Text of a Google Slides deck or Google Doc that a Canvas page embeds after "Publish to the web" (iframe `src` containing `/d/e/2PACX-`): `--- Slide N ---` sections with links and image alt text, `slides` ranges, `offset`/`max_chars` windows. Page tools add a server note when a page embeds one. A direct Google file link is not fetched; the error gives the file ID for a Google Workspace MCP tool |
 
 ### Learning Designer Tools
 Course design, quality assurance, and WCAG-oriented accessibility review.
@@ -263,6 +264,7 @@ Advanced tools for bulk operations and custom logic.
 | "Where did the teacher mention X?" | `search_all_courses` | Searches every course and attachment text at once |
 | Read a PDF/Word/PowerPoint/Excel file | `extract_file_text` | Text with page markers; not base64 like `read_course_file` |
 | See a worksheet, diagram or scan | `render_pdf_pages` | Native images for multimodal models |
+| Read a Google Slides/Doc embedded in a page (e.g. a daily agenda deck) | `read_google_embed` | Page tools show only the iframe URL |
 
 ### Token Efficiency Decision Tree
 

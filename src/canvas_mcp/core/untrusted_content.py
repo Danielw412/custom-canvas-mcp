@@ -162,6 +162,7 @@ READ_TOOL_CONTENT_POLICIES: dict[str, ReadToolContentPolicy] = {
     "list_users": _fenced("fence_untrusted_inline"),
     "parse_ufixit_violations": _fenced("fence_untrusted_fields"),
     "read_course_file": _fenced("fence_untrusted"),
+    "read_google_embed": _fenced("_format"),
     "render_pdf_pages": _fenced("_render_result"),
     "scan_course_content_accessibility": _fenced("fence_untrusted_fields"),
     "search_all_courses": _fenced("_render"),

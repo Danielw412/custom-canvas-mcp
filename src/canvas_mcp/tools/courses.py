@@ -17,6 +17,7 @@ from ..core.client import fetch_all_paginated_results, make_canvas_request
 from ..core.config import get_config
 from ..core.credentials import is_http_request_active
 from ..core.dates import format_date
+from ..core.google_embeds import google_embed_note
 from ..core.guarded_edit import (
     NOTHING_WRITTEN,
     BodyGuard,
@@ -653,13 +654,13 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
         # a single fence; only our own framing stays outside. The inventory is
         # computed from the raw body BEFORE fencing, so spoof-neutralization
         # can never alter what it sees.
-        untrusted = (
-            f"Title: {title}\n\n{body}"
-            + format_media_inventory(extract_embedded_media(body))
-        )
+        media = extract_embedded_media(body)
+        untrusted = f"Title: {title}\n\n{body}" + format_media_inventory(media)
+        # The note is built from counts only, so it stays outside the fence.
         return (
             f"Page Content for page '{page_url_or_id}' in Course {course_display} ({status}):\n\n"
             + fence_untrusted(untrusted, "page title, body, and media inventory")
+            + google_embed_note(media)
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -754,7 +755,7 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
 
         result += "\n" + fence_untrusted(
             untrusted, "page title, text preview, and media inventory"
-        )
+        ) + google_embed_note(media)
 
         return result
 
@@ -790,6 +791,7 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
         return (
             f"Front Page for Course {course_display} (Updated: {updated_at}):\n\n"
             + fence_untrusted(f"Title: {title}\n\n{body}", "front page title and body")
+            + google_embed_note(extract_embedded_media(body))
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))

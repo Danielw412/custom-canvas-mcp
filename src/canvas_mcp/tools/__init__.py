@@ -22,6 +22,7 @@ from .discussions import (
 from .documents import register_document_tools
 from .enrollment import register_enrollment_tools
 from .files import register_educator_file_tools, register_shared_file_tools
+from .google_embeds import register_google_embed_tools
 from .group_creation import register_group_creation_tools
 from .messaging import (
     register_educator_messaging_tools,
@@ -52,6 +53,7 @@ __all__ = [
     'register_course_tools',
     'register_discovery_tools',
     'register_document_tools',
+    'register_google_embed_tools',
     'register_enrollment_tools',
     'register_group_creation_tools',
     'register_educator_assignment_tools',

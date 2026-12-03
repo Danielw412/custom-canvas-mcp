@@ -2589,6 +2589,10 @@ processes with time and memory limits, and everything authored in Canvas
 content. Settings: `DOCUMENT_*`, `OCR_*`, `RENDER_*` and `SEARCH_*` in
 `env.template`.
 
+A fifth tool, `read_google_embed`, is the one exception to "Canvas IDs only": it
+takes the URL of a Google Slides deck or Doc that a page embeds, and reads it
+from `docs.google.com` only (see its safety notes).
+
 #### `extract_file_text`
 Readable text from a Canvas file: PDF, Word (DOCX), PowerPoint (PPTX), Excel
 (XLSX), plain text (TXT, CSV, Markdown, JSON, ...), HTML, and images. Structure
@@ -2632,6 +2636,45 @@ A text block before the images says they show Canvas-authored content.
 **Limits:** `RENDER_MAX_PAGES` pages per call (default 10), long edge
 `RENDER_MAX_LONG_EDGE` px (default 2000), about 8 MB of images per call; the
 response names the pages to request next.
+
+---
+
+#### `read_google_embed`
+Text of a Google Slides deck or Google Doc that a Canvas page embeds as an
+iframe after the teacher chose **File → Share → Publish to the web** (the
+iframe `src` contains `/d/e/2PACX-`). Canvas only stores the iframe, so the
+page tools show its URL and nothing more; `get_page_content`,
+`get_page_details` and `get_front_page` add a short server note (outside the
+untrusted-content fence) when a page embeds one.
+
+Slides come back as `--- Slide N ---` sections in deck order: the text boxes,
+the slide's links (Google's `google.com/url?q=` wrappers removed) and image alt
+text. Text drawn inside pictures, charts or videos is not included. A Doc
+comes back as one block of text followed by its links.
+
+The publish ID is not the file's Drive ID, so the Google Slides/Drive APIs (and
+a Google Workspace MCP server) cannot open a published-only link. The reverse
+also holds: a direct link to a Google file (`/d/<fileId>/edit`) is not fetched
+here; the error names the file ID and the Google Workspace tool
+(`get_presentation`, `get_doc_content`, `read_sheet_values`) that can read it
+with an account that has access. Published Google Sheets are not supported.
+
+**Parameters:**
+- `url`: the iframe `src` or link (`https://docs.google.com/presentation/d/e/2PACX-.../pubembed?...` or `.../document/d/e/2PACX-.../pub`)
+- `slides` (optional): `"1"`, `"1-5"`, `"2,4,7-9"`, `"10-"` (default all). Agenda decks usually put the newest day first
+- `max_chars` (optional): characters returned (default 20000, max 200000)
+- `offset` (optional): character offset to continue a truncated read (default 0)
+
+**Returns:** Kind and title, the public link, slide count and the slides
+returned, the character window, continuation arguments when cut, and the fenced
+text.
+
+**Safety:** the only tool that contacts a site other than Canvas. Only
+`https://docs.google.com` is contacted, at a URL rebuilt from the validated
+publish ID (no caller-supplied host, path or query reaches the network), with
+no Canvas token or cookies; redirects are not followed (an unpublished file
+redirects to a Google sign-in page, which is reported); the reply is capped at
+30 MB and time-limited; parsed results are cached per caller for `CACHE_TTL`.
 
 ---
 

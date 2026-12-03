@@ -58,6 +58,7 @@ from .tools import (
     register_educator_module_tools,
     register_educator_page_crud_tools,
     register_enrollment_tools,
+    register_google_embed_tools,
     register_group_creation_tools,
     register_page_tools,
     register_peer_review_comment_tools,
@@ -548,6 +549,8 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     register_self_identity_tools(mcp)
     # Read-only document, search and assignment-context tools (every profile).
     register_document_tools(mcp)
+    # Reads Google Slides/Docs that Canvas pages embed (published to the web only).
+    register_google_embed_tools(mcp)
     register_search_tools(mcp)
     register_assignment_context_tools(mcp)
 
@@ -703,7 +706,7 @@ def main() -> None:
         "--role",
         choices=["student", "educator", "all"],
         default=None,
-        help="Tool profile: student (~55 tools), educator (~100 tools), all (default: all)"
+        help="Tool profile: student (~56 tools), educator (~101 tools), all (default: all)"
     )
     parser.add_argument(
         "--list-grants",
