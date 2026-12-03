@@ -495,8 +495,8 @@ To finish ChatGPT: in ChatGPT (developer mode) add a custom connector of type
 Run on this machine (Linux, Python 3.13 venv from `uv.lock`), 2026-12-01.
 
 **Automated (repository suite).** `pytest tests/`: 4978 passed, 30 skipped, 0 failed (about 9 min; 61 of them for `read_google_embed`). Baseline
-before any change: 4634 passed, 30 skipped. `ruff check src tests` and `mypy src/`: clean. `read_google_embed` was also run against a live published deck (69 slides).
-`mypy src`: clean (70 files). `scripts/sync_site_facts.py --check`: current.
+before any change: 4634 passed, 30 skipped. `ruff check src tests`: clean. `read_google_embed` was also run against a live published deck (69 slides).
+`mypy src`: clean (72 files). `scripts/sync_site_facts.py --check`: current.
 
 265 new tests:
 
